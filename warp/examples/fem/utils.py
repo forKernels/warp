@@ -6,6 +6,7 @@ import gc
 import os
 import sys
 import time
+import warnings
 from typing import Any
 
 import numpy as np
@@ -715,7 +716,7 @@ class Plot:
             try:
                 return self._plot_matplotlib(options, save=save)
             except ModuleNotFoundError:
-                wp.utils.warn("pyvista or matplotlib must be installed to visualize solution results")
+                warnings.warn("pyvista or matplotlib must be installed to visualize solution results", stacklevel=2)
 
     def _plot_pyvista(self, options: dict[str, Any], save: str | None = None):
         import pyvista  # noqa: PLC0415
@@ -738,7 +739,7 @@ class Plot:
                 offsets = np.cumsum(counts)
                 ranges = np.array([offsets - counts, offsets]).T
                 faces = np.concatenate(
-                    [[count, *list(indices[beg:end])] for (count, (beg, end)) in zip(counts, ranges, strict=False)]
+                    [[count, *list(indices[beg:end])] for (count, (beg, end)) in zip(counts, ranges, strict=True)]
                 )
                 ref_geom = pyvista.PolyData(vertices, faces)
             else:
@@ -1022,7 +1023,7 @@ class Plot:
             plot_fn = None
             plot_3d = False
             cmap_name = args.get("cmap", None)
-            plot_opts = {"cmap": cm.colormaps.get_cmap(cmap_name) if cmap_name else cm.viridis}
+            plot_opts = {"cmap": plt.get_cmap(cmap_name) if cmap_name else cm.viridis}
 
             if color_values_list is not None:
                 plot_opts["clim"] = self._get_field_value_range(color_values_list, options.get(color_field_name, {}))

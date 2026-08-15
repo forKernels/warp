@@ -14,10 +14,8 @@ import warp as wp
 from warp._src.codegen import Struct, StructInstance, get_annotations
 from warp._src.fem.operator import Integrand
 from warp._src.fem.types import Domain, Field
+from warp._src.logger import log_warning
 from warp._src.types import get_type_code, type_repr, type_scalar_type, type_size, type_size_in_bytes, type_to_warp
-from warp._src.utils import warn
-
-_wp_module_name_ = "warp.fem.cache"
 
 _kernel_cache = {}
 _struct_cache = {}
@@ -224,7 +222,7 @@ def populate_argument_struct(value_struct: StructInstance, values: dict[str, Any
 
     missing_values = Args.vars.keys() - values.keys()
     if missing_values:
-        warn(
+        log_warning(
             f"Missing values for parameter(s) '{', '.join(missing_values)}' of the function '{func_name}', will be zero-initialized"
         )
 
@@ -465,10 +463,9 @@ class TemporaryStore:
 
             self._pool: list[int] = []  # Currently available buffers for borrowing, ordered by size
             self._pool_capacities: list[int] = []  # Sizes of available arrays for borrowing, ascending
-            self._allocs: dict[int, int] = {}  # All allocated capacities, including borrowed ones
+            self._allocs: dict[int, tuple[int, object]] = {}  # ptr -> (capacity, deallocate)
 
             self._dtype_size = type_size_in_bytes(dtype)
-            self._allocator = device.get_allocator(pinned=self.pinned)
             self._deleter = TemporaryStore.Pool.Deleter(self)
 
             # self._held_temporaries = set()  # Temporaries that are prevented from going out of scope
@@ -506,8 +503,10 @@ class TemporaryStore:
                         grow_factor = 1.5
                         capacity = max(int(self._pool_capacities[-1] * grow_factor), capacity)
 
-                    ptr = self._allocator.alloc(capacity)
-                    self._allocs[ptr] = capacity
+                    allocator = self.device.get_allocator(pinned=self.pinned)
+                    with self.device.context_guard:
+                        ptr = allocator.allocate(capacity)
+                    self._allocs[ptr] = (capacity, allocator.deallocate)
                 deleter = self._deleter
 
             temporary = Temporary(
@@ -523,7 +522,7 @@ class TemporaryStore:
             return temporary
 
         def redeem(self, ptr: int):
-            capacity = self._allocs[ptr]
+            capacity, _ = self._allocs[ptr]
             # Insert back array into available pool
             index = bisect.bisect_left(
                 a=self._pool_capacities,
@@ -533,12 +532,17 @@ class TemporaryStore:
             self._pool_capacities.insert(index, capacity)
 
         def detach(self, array: Temporary):
-            del self._allocs[array.ptr]
-            array.deleter = self._allocator.deleter
+            _, deallocate = self._allocs.pop(array.ptr)
+            array.deleter = deallocate
 
         def __del__(self):
-            for ptr, capacity in self._allocs.items():
-                self._allocator.free(ptr, capacity)
+            for ptr, (capacity, deallocate) in self._allocs.items():
+                try:
+                    with self.device.context_guard:
+                        deallocate(ptr, capacity)
+                except (TypeError, AttributeError):
+                    # Suppress TypeError and AttributeError when callables become None during shutdown
+                    pass
 
     def __init__(self):
         self.clear()
@@ -603,9 +607,12 @@ class TemporaryStore:
 
         from warp._src.context import runtime  # noqa: PLC0415
 
-        if runtime.tape is not None:
-            # Prevent early release if a tape is being captured
-            # Rely on usual garbage collection instead
+        if runtime.tape is not None or runtime._apic_capture is not None:
+            # Prevent early release while a wp.Tape or an APIC graph capture is
+            # recording: the captured byte stream references the buffer by
+            # pointer, so it must stay alive (and unrecycled) until the graph is
+            # destroyed. Rely on garbage collection plus the capture's _regions
+            # retention instead.
             return
 
         temporary = temporary_ref()
@@ -648,10 +655,19 @@ def borrow_temporary(
         device: device on which the memory should be allocated; if ``None``, the current device will be used.
     """
 
+    from warp._src.context import runtime  # noqa: PLC0415
+
     if temporary_store is None:
         temporary_store = TemporaryStore._default_store
 
-    if temporary_store is None:
+    # During APIC graph capture, bypass the recycling pool. The captured byte
+    # stream references buffers by pointer, so a borrowed temporary must not be
+    # handed back to a later borrow. A non-pool array -- its own allocator
+    # deleter, never entered into Pool._allocs -- is never re-issued; track_array()
+    # retains it via the capture's _regions for the graph's lifetime, and
+    # release()/detach() are suppressed while a capture is active (see
+    # _release_temporary).
+    if temporary_store is None or runtime._apic_capture is not None:
         return TemporaryStore.add_temporary_convenience_methods(
             Temporary(shape=shape, dtype=dtype, pinned=pinned, device=device, requires_grad=requires_grad)
         )

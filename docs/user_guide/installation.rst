@@ -40,11 +40,21 @@ Conda Installation
 ------------------
 
 Conda packages for Warp are also available on the `conda-forge <https://anaconda.org/conda-forge/warp-lang>`__ channel.
+By default, the CUDA variant with the latest toolkit version is installed:
 
 .. code-block:: sh
 
-    # Install warp-lang specifically built against CUDA Toolkit 12.6
-    $ conda install conda-forge::warp-lang=*=*cuda126*
+    $ conda install conda-forge::warp-lang
+
+To install a specific variant, use a build string filter:
+
+.. code-block:: sh
+
+    # CPU-only (no CUDA dependencies)
+    $ conda install conda-forge::warp-lang=*=*cpu*
+
+    # CUDA 12.9
+    $ conda install conda-forge::warp-lang=*=*cuda129*
 
 For more information, see the community-maintained feedstock for Warp
 `here <https://github.com/conda-forge/warp-lang-feedstock>`__.
@@ -63,11 +73,11 @@ the ``pip install`` command, e.g.
    * - Platform
      - Install Command
    * - Linux aarch64
-     - ``pip install https://github.com/NVIDIA/warp/releases/download/v1.12.0/warp_lang-1.12.0+cu13-py3-none-manylinux_2_34_aarch64.whl``
+     - ``pip install https://github.com/NVIDIA/warp/releases/download/v1.16.0/warp_lang-1.16.0+cu13-py3-none-manylinux_2_34_aarch64.whl``
    * - Linux x86-64
-     - ``pip install https://github.com/NVIDIA/warp/releases/download/v1.12.0/warp_lang-1.12.0+cu13-py3-none-manylinux_2_28_x86_64.whl``
+     - ``pip install https://github.com/NVIDIA/warp/releases/download/v1.16.0/warp_lang-1.16.0+cu13-py3-none-manylinux_2_28_x86_64.whl``
    * - Windows x86-64
-     - ``pip install https://github.com/NVIDIA/warp/releases/download/v1.12.0/warp_lang-1.12.0+cu13-py3-none-win_amd64.whl``
+     - ``pip install https://github.com/NVIDIA/warp/releases/download/v1.16.0/warp_lang-1.16.0+cu13-py3-none-win_amd64.whl``
 
 The ``--force-reinstall`` option may need to be used to overwrite a previous installation.
 
@@ -92,7 +102,7 @@ Warp checks the installed driver during initialization and will report a warning
     Warp UserWarning:
        Insufficient CUDA driver version.
        The minimum required CUDA driver version is 12.0, but the installed CUDA driver version is 11.8.
-       Visit https://nvidia.github.io/warp/user_guide/installation.html for guidance.
+       Visit https://nvidia.github.io/warp/stable/user_guide/installation.html for guidance.
 
 This will make CUDA devices unavailable, but the CPU can still be used.
 
@@ -140,8 +150,8 @@ Building from Source
 
 For developers who want to build the library themselves the following tools are required:
 
-* Microsoft Visual Studio (Windows), minimum version 2019
-* GCC (Linux), minimum version 9.4
+* (Windows) Microsoft Visual Studio, minimum version 2019
+* (Linux) GCC, minimum version 9.4
 * `CUDA Toolkit <https://developer.nvidia.com/cuda-toolkit>`_, minimum version 12.0
 * `Git Large File Storage <https://git-lfs.com>`_
 
@@ -155,7 +165,19 @@ Upon success, the script will output platform-specific binary files in ``warp/bi
 The build script will look for the CUDA Toolkit in its default installation path.
 This path can be overridden by setting the ``CUDA_PATH`` environment variable. Alternatively,
 the path to the CUDA Toolkit can be passed to the build command as
-``--cuda-path="..."``. After building, the Warp package should be installed using:
+``--cuda-path="..."``.
+
+By default, CUDA libraries (cudart, NVRTC, nvJitLink, MathDx) are linked statically
+to produce self-contained binaries. To link against shared CUDA libraries instead,
+pass ``--use-dynamic-cuda``:
+
+.. code-block:: console
+
+    $ python build_lib.py --use-dynamic-cuda
+
+The corresponding shared libraries must be available at runtime when using this option.
+
+After building, the Warp package should be installed using:
 
 .. code-block:: console
 
@@ -163,6 +185,94 @@ the path to the CUDA Toolkit can be passed to the build command as
 
 The ``-e`` option is optional but ensures that subsequent modifications to the
 library will be reflected in the Python package.
+
+CMake build
+~~~~~~~~~~~
+
+Developers who have CMake installed can use the alternate CMake build path.
+This builds the native Warp libraries in place, like ``build_lib.py``, while
+letting CMake and the selected generator handle parallel and incremental
+rebuilds.
+The commands shown below require CMake 3.24 or newer and Ninja. CMake also uses
+a Python 3.10+ environment with NumPy installed to regenerate derived native
+headers. By default, CMake may fetch LLVM and ``libmathdx`` through Packman
+unless explicit paths are provided or the corresponding features are disabled
+(``-DWARP_BUILD_CLANG=OFF`` for LLVM, ``-DWARP_USE_LIBMATHDX=OFF`` for
+``libmathdx``, or ``-DWARP_ENABLE_CUDA=OFF`` for a CPU-only build).
+
+From the repository root, the recommended path uses
+`uv <https://docs.astral.sh/uv/>`__ to prepare the Python environment before
+configuring and building:
+
+.. code-block:: console
+
+    $ uv sync --no-install-project
+    $ cmake -S . -B _build/cmake -G Ninja
+    $ cmake --build _build/cmake --parallel
+
+Without ``uv``, use a Python environment you manage and install NumPy before
+running the CMake commands:
+
+.. code-block:: console
+
+    $ python -m pip install numpy
+    $ cmake -S . -B _build/cmake -G Ninja
+    $ cmake --build _build/cmake --parallel
+
+Upon success, the CMake build writes the native libraries to ``warp/bin/``.
+The default CMake build enables CUDA on Linux and Windows, disables CUDA on
+macOS, and builds both ``warp`` and ``warp-clang``. Pass
+``-DWARP_ENABLE_CUDA=OFF`` for a CPU-only CMake build. CUDA builds default to a
+single PTX target for fast local builds; use ``CMAKE_CUDA_ARCHITECTURES`` to
+select different GPU architectures. Use ``build_lib.py`` for release builds
+that need Warp's full GPU architecture coverage.
+
+To use a specific CUDA Toolkit:
+
+.. code-block:: console
+
+    $ cmake -S . -B _build/cmake -G Ninja -DWARP_CUDA_PATH=/usr/local/cuda
+    $ cmake --build _build/cmake --parallel
+
+To link against shared CUDA libraries in the CMake build:
+
+.. code-block:: console
+
+    $ cmake -S . -B _build/cmake -G Ninja -DWARP_USE_DYNAMIC_CUDA=ON
+    $ cmake --build _build/cmake --parallel
+
+The corresponding shared CUDA libraries, including ``libnvptxcompiler``, must
+be available at runtime when using this option.
+
+To use an existing LLVM installation for ``warp-clang``:
+
+.. code-block:: console
+
+    $ cmake -S . -B _build/cmake -G Ninja -DWARP_LLVM_PATH=/opt/llvm
+    $ cmake --build _build/cmake --parallel
+
+To use an existing ``libmathdx`` installation:
+
+.. code-block:: console
+
+    $ cmake -S . -B _build/cmake -G Ninja -DWARP_LIBMATHDX_PATH=/path/to/libmathdx
+    $ cmake --build _build/cmake --parallel
+
+To build for specific CUDA architectures:
+
+.. code-block:: console
+
+    $ cmake -S . -B _build/cmake -G Ninja -DCMAKE_CUDA_ARCHITECTURES="86;89"
+    $ cmake --build _build/cmake --parallel
+
+After building, verify that the libraries can be loaded:
+
+.. code-block:: console
+
+    $ uv run python -c "import warp; warp.print_diagnostics()"
+
+The CMake path is a native library build path only. It does not replace the
+Python package build backend used for wheels.
 
 .. _conda:
 
@@ -366,3 +476,15 @@ environments, and building the wheel file.
 After building the image with ``docker build -t warp-prod:example .``, we can use ``docker image ls`` to compare the
 image sizes.
 ``warp-prod:example`` is about 3.18 GB, while ``warp-github-clone:example`` is 9.03 GB!
+
+Using Warp in Omniverse
+-----------------------
+
+Omniverse extensions for Warp are available in the extension registry inside Omniverse Kit.
+
+The ``omni.warp.core`` extension installs Warp into Omniverse Kit's Python environment,
+which allows users to import the module in their scripts and nodes.
+
+Please see the
+`Omniverse Warp Documentation <https://docs.omniverse.nvidia.com/extensions/latest/ext_warp.html>`_
+for more details on how to use Warp in Omniverse.

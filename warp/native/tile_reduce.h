@@ -29,36 +29,58 @@ template <typename T> int argmin_tracker(T champion_value, T current_value, int 
 
 #if defined(__CUDA_ARCH__)
 
+// half / float16 needs a dedicated overload: the generic template below builds an
+// anonymous union over T, whose default constructor is deleted when T has a
+// non-trivial default constructor (as half does). Shuffle the raw bits instead.
+inline CUDA_CALLABLE half warp_shuffle_down(half val, int offset, int mask)
+{
+    unsigned int bits = static_cast<unsigned int>(val.u);
+    bits = __shfl_down_sync(mask, bits, offset, WP_TILE_WARP_SIZE);
+
+    half result;
+    result.u = static_cast<unsigned short>(bits);
+    return result;
+}
+
+#ifndef WP_NO_BFLOAT16
+inline CUDA_CALLABLE bfloat16 warp_shuffle_down(bfloat16 val, int offset, int mask)
+{
+    unsigned int bits = static_cast<unsigned int>(val.u);
+    bits = __shfl_down_sync(mask, bits, offset, WP_TILE_WARP_SIZE);
+
+    bfloat16 result;
+    result.u = static_cast<unsigned short>(bits);
+    return result;
+}
+#endif  // WP_NO_BFLOAT16
+
 template <typename T> inline CUDA_CALLABLE T warp_shuffle_down(T val, int offset, int mask)
 {
+    // Shuffle word-by-word over the raw bytes so any trivially-copyable value type is
+    // supported. A plain word buffer (rather than a union over T) avoids the deleted
+    // default constructor that a union acquires when T has a non-trivial default
+    // constructor (e.g. quaternions and transforms), and is padded up to a word
+    // multiple so partial-word types stay in bounds. The buffers are over-aligned to
+    // max(alignof(T), alignof(Word)) so reinterpreting them as a T* is well-defined for
+    // over-aligned types such as wp::float64 (alignas cannot request less than the
+    // array's natural Word alignment, so the Word floor is required).
     typedef unsigned int Word;
-
-    union {
-        T output;
-        Word output_storage;
-    };
-
-    union {
-        T input;
-        Word input_storage;
-    };
-
-    input = val;
-
-    Word* dest = reinterpret_cast<Word*>(&output);
-    Word* src = reinterpret_cast<Word*>(&input);
-
-    unsigned int shuffle_word;
 
     constexpr int word_count = (sizeof(T) + sizeof(Word) - 1) / sizeof(Word);
 
+    constexpr size_t buffer_align = alignof(T) > alignof(Word) ? alignof(T) : alignof(Word);
+
+    alignas(buffer_align) Word input[word_count] = {};
+    alignas(buffer_align) Word output[word_count] = {};
+
+    *reinterpret_cast<T*>(input) = val;
+
     WP_PRAGMA_UNROLL
     for (int i = 0; i < word_count; ++i) {
-        shuffle_word = __shfl_down_sync(mask, src[i], offset, WP_TILE_WARP_SIZE);
-        dest[i] = shuffle_word;
+        output[i] = __shfl_down_sync(mask, input[i], offset, WP_TILE_WARP_SIZE);
     }
 
-    return output;
+    return *reinterpret_cast<T*>(output);
 }
 
 // vector overload
@@ -73,6 +95,31 @@ inline CUDA_CALLABLE wp::vec_t<Length, T> warp_shuffle_down(wp::vec_t<Length, T>
     return result;
 }
 
+template <unsigned Length>
+inline CUDA_CALLABLE wp::vec_t<Length, half> warp_shuffle_down(wp::vec_t<Length, half> val, int offset, int mask)
+{
+    wp::vec_t<Length, half> result;
+
+    for (unsigned i = 0; i < Length; ++i)
+        result[i] = warp_shuffle_down(val[i], offset, mask);
+
+    return result;
+}
+
+#ifndef WP_NO_BFLOAT16
+template <unsigned Length>
+inline CUDA_CALLABLE wp::vec_t<Length, bfloat16>
+warp_shuffle_down(wp::vec_t<Length, bfloat16> val, int offset, int mask)
+{
+    wp::vec_t<Length, bfloat16> result;
+
+    for (unsigned i = 0; i < Length; ++i)
+        result[i] = warp_shuffle_down(val[i], offset, mask);
+
+    return result;
+}
+#endif  // WP_NO_BFLOAT16
+
 // matrix overload
 template <unsigned Rows, unsigned Cols, typename T>
 inline CUDA_CALLABLE wp::mat_t<Rows, Cols, T> warp_shuffle_down(wp::mat_t<Rows, Cols, T> val, int offset, int mask)
@@ -82,6 +129,87 @@ inline CUDA_CALLABLE wp::mat_t<Rows, Cols, T> warp_shuffle_down(wp::mat_t<Rows, 
     for (unsigned i = 0; i < Rows; ++i)
         for (unsigned j = 0; j < Cols; ++j)
             result.data[i][j] = __shfl_down_sync(mask, val.data[i][j], offset, WP_TILE_WARP_SIZE);
+
+    return result;
+}
+
+template <unsigned Rows, unsigned Cols>
+inline CUDA_CALLABLE wp::mat_t<Rows, Cols, half>
+warp_shuffle_down(wp::mat_t<Rows, Cols, half> val, int offset, int mask)
+{
+    wp::mat_t<Rows, Cols, half> result;
+
+    for (unsigned i = 0; i < Rows; ++i)
+        for (unsigned j = 0; j < Cols; ++j)
+            result.data[i][j] = warp_shuffle_down(val.data[i][j], offset, mask);
+
+    return result;
+}
+
+#ifndef WP_NO_BFLOAT16
+template <unsigned Rows, unsigned Cols>
+inline CUDA_CALLABLE wp::mat_t<Rows, Cols, bfloat16>
+warp_shuffle_down(wp::mat_t<Rows, Cols, bfloat16> val, int offset, int mask)
+{
+    wp::mat_t<Rows, Cols, bfloat16> result;
+
+    for (unsigned i = 0; i < Rows; ++i)
+        for (unsigned j = 0; j < Cols; ++j)
+            result.data[i][j] = warp_shuffle_down(val.data[i][j], offset, mask);
+
+    return result;
+}
+#endif  // WP_NO_BFLOAT16
+
+
+template <typename T> inline CUDA_CALLABLE T* warp_shuffle_down(T* val, int offset, int mask)
+{
+    unsigned long long ptr = reinterpret_cast<unsigned long long>(val);
+    unsigned int ptr_lo = static_cast<unsigned int>(ptr);
+    unsigned int ptr_hi = static_cast<unsigned int>(ptr >> 32);
+    ptr_lo = __shfl_down_sync(mask, ptr_lo, offset, WP_TILE_WARP_SIZE);
+    ptr_hi = __shfl_down_sync(mask, ptr_hi, offset, WP_TILE_WARP_SIZE);
+    ptr = (static_cast<unsigned long long>(ptr_hi) << 32) | static_cast<unsigned long long>(ptr_lo);
+    return reinterpret_cast<T*>(ptr);
+}
+
+inline CUDA_CALLABLE wp::shape_t warp_shuffle_down(wp::shape_t val, int offset, int mask)
+{
+    wp::shape_t result;
+
+    for (int i = 0; i < wp::ARRAY_MAX_DIMS; ++i)
+        result.dims[i] = __shfl_down_sync(mask, val.dims[i], offset, WP_TILE_WARP_SIZE);
+
+    return result;
+}
+
+template <typename T> inline CUDA_CALLABLE wp::array_t<T> warp_shuffle_down(wp::array_t<T> val, int offset, int mask)
+{
+    wp::array_t<T> result;
+
+    result.data = wp::warp_shuffle_down(val.data, offset, mask);
+    result.grad = wp::warp_shuffle_down(val.grad, offset, mask);
+    result.shape = wp::warp_shuffle_down(val.shape, offset, mask);
+    for (int i = 0; i < wp::ARRAY_MAX_DIMS; ++i)
+        result.strides[i] = __shfl_down_sync(mask, val.strides[i], offset, WP_TILE_WARP_SIZE);
+    result.ndim
+        = static_cast<uint16_t>(__shfl_down_sync(mask, static_cast<unsigned int>(val.ndim), offset, WP_TILE_WARP_SIZE));
+    result.flags = static_cast<uint16_t>(
+        __shfl_down_sync(mask, static_cast<unsigned int>(val.flags), offset, WP_TILE_WARP_SIZE)
+    );
+
+    return result;
+}
+
+template <typename T>
+inline CUDA_CALLABLE wp::indexedarray_t<T> warp_shuffle_down(wp::indexedarray_t<T> val, int offset, int mask)
+{
+    wp::indexedarray_t<T> result;
+
+    result.arr = wp::warp_shuffle_down(val.arr, offset, mask);
+    for (int i = 0; i < wp::ARRAY_MAX_DIMS; ++i)
+        result.indices[i] = wp::warp_shuffle_down(val.indices[i], offset, mask);
+    result.shape = wp::warp_shuffle_down(val.shape, offset, mask);
 
     return result;
 }
@@ -401,10 +529,7 @@ template <int Axis, typename Op, typename Tile> CUDA_CALLABLE_DEVICE auto tile_r
     WP_PRAGMA_UNROLL
     for (int i = 0; i < OutputRegLayout::NumRegs; ++i) {
         int linear = OutputRegLayout::linear_from_register(i);
-        if (!OutputRegLayout::valid(linear))
-            break;
-
-        output.data[i] = output_buffer[linear];
+        output.data[i] = OutputRegLayout::valid(linear) ? output_buffer[linear] : T {};
     }
 
     return output;
@@ -597,26 +722,27 @@ template <typename Tile, typename Op, typename OpTrack> auto tile_arg_reduce_imp
 
 #endif  // !defined(__CUDA_ARCH__)
 
-inline void adj_tile_reduce_impl()
-{
-    // todo: general purpose reduction gradients not implemented
-}
-
-inline void adj_tile_reduce_axis_impl()
-{
-    // todo: axis-specific reduction gradients not implemented
-}
-
 // entry point for Python code-gen, wraps op in a lambda to perform overload resolution
 #define tile_reduce(op, t) tile_reduce_impl([](auto x, auto y) { return op(x, y);}, t)
-#define adj_tile_reduce(op, t, adj_op, adj_t, adj_ret) adj_tile_reduce_impl()
+
+template <typename Op, typename Tile, typename AdjOp, typename AdjTile, typename AdjRet>
+void adj_tile_reduce(Op op, Tile& t, AdjOp& adj_op, AdjTile& adj_t, AdjRet& adj_ret)
+{
+    // MISSINGADJOINT: for differentiable ops, distribute adj_ret to all input elements via
+    // op's adjoint
+}
 
 #define tile_arg_reduce(op, opTrack, t) tile_arg_reduce_impl([](auto x, auto y) { return op(x, y);}, [](auto a, auto b, auto c, auto d) { return opTrack(a, b, c, d); }, t)
-#define adj_tile_arg_reduce(op, t, adj_op, adj_t, adj_ret) adj_tile_arg_reduce_impl()
 
 // axis-specific reduction entry points
 #define tile_reduce_axis(op, t, axis) tile_reduce_axis_impl<axis>([](auto x, auto y) { return op(x, y);}, t)
-#define adj_tile_reduce_axis(op, t, axis, adj_op, adj_t, adj_axis, adj_ret) adj_tile_reduce_axis_impl()
+
+template <typename Op, typename Tile, typename AdjOp, typename AdjTile, typename AdjRet>
+void adj_tile_reduce_axis(Op op, Tile& t, int axis, AdjOp& adj_op, AdjTile& adj_t, int& adj_axis, AdjRet& adj_ret)
+{
+    // MISSINGADJOINT: for differentiable ops, distribute adj_ret along the reduction axis
+    // via op's adjoint
+}
 
 // convenience methods for specific reductions
 
@@ -647,6 +773,155 @@ template <typename Tile, typename AdjTile> CUDA_CALLABLE void adj_tile_sum(Tile&
         adj_ret_reg.data[i] += scratch;
     }
     adj_t.grad_add(adj_ret_reg);
+}
+
+// Fused element-wise multiply and cross-thread reduce (dot product).
+// Returns a single-element tile (same convention as tile_sum / tile_reduce).
+// Accesses each tile in its native storage without copying to registers.
+template <typename TileA, typename TileB> CUDA_CALLABLE auto tile_dot(TileA& a, TileB& b)
+{
+    using T = typename TileA::Type;
+    using ScalarT = decltype(tensordot(T {}, T {}));
+    using ShapeA = typename TileA::Layout::Shape;
+    using ShapeB = typename TileB::Layout::Shape;
+
+    static_assert(ShapeA::N == ShapeB::N, "Tile shapes must match for tile_dot");
+    static_assert(ShapeA::size() == ShapeB::size(), "Tile sizes must match for tile_dot");
+    static_assert(ShapeA::size() > 0, "tile_dot requires non-empty tiles");
+
+    auto output = tile_register_t<ScalarT, tile_layout_register_t<tile_shape_t<1>>>();
+
+    // Use the register layout to drive the per-thread iteration.
+    using RegLayout = tile_layout_register_t<ShapeA>;
+
+    // Phase 1: per-thread partial dot product — read each tile in native storage
+    ScalarT thread_sum = ScalarT(0);
+    bool has_data = false;
+
+    WP_PRAGMA_UNROLL
+    for (int i = 0; i < RegLayout::NumRegs; ++i) {
+        const int linear = RegLayout::linear_from_register(i);
+        if (!RegLayout::valid(linear))
+            break;
+
+        thread_sum += tensordot(tile_read(a, i, linear), tile_read(b, i, linear));
+        has_data = true;
+    }
+
+    // Phase 2: cross-thread reduction (same pattern as tile_reduce_impl)
+#if defined(__CUDA_ARCH__)
+    constexpr int warp_count = (WP_TILE_BLOCK_DIM + WP_TILE_WARP_SIZE - 1) / WP_TILE_WARP_SIZE;
+    auto add_op = [](ScalarT x, ScalarT y) { return x + y; };
+
+    ScalarT result {};
+    if constexpr (warp_count == 1) {
+        unsigned int mask = __ballot_sync(0xFFFFFFFF, has_data);
+        if (has_data)
+            result = warp_reduce(thread_sum, add_op, mask);
+
+        int first_active = __ffs(mask) - 1;
+        if (threadIdx.x == first_active)
+            output.data[0] = result;
+    } else {
+        __shared__ ScalarT partials[warp_count];
+        __shared__ int active_warps;
+
+        if (threadIdx.x == 0)
+            active_warps = 0;
+        WP_TILE_SYNC();
+
+        result = block_combine_thread_results(thread_sum, has_data, add_op, partials, active_warps);
+
+        if (threadIdx.x == 0)
+            output.data[0] = result;
+    }
+#else
+    output.data[0] = thread_sum;
+#endif
+
+    return output;
+}
+
+// Adjoint for tile_dot: result = sum_i(tensordot(a[i], b[i]))
+// adj_a[i] += adj_ret * b[i]
+// adj_b[i] += adj_ret * a[i]
+// adj_ret is a single-element tile; broadcast its value to all threads
+// (same pattern as adj_tile_sum).
+template <typename TileA, typename TileB, typename AdjTileA, typename AdjTileB, typename AdjRet>
+CUDA_CALLABLE void adj_tile_dot(TileA& a, TileB& b, AdjTileA& adj_a, AdjTileB& adj_b, AdjRet& adj_ret)
+{
+    using ScalarT = decltype(tensordot(typename TileA::Type {}, typename TileA::Type {}));
+
+    auto adj_reg = adj_ret.grad_to_register();
+
+#if !defined(__CUDA_ARCH__)
+    ScalarT scratch = adj_reg.data[0];
+#else
+    // broadcast incoming adjoint to block
+    __shared__ ScalarT scratch;
+    if (WP_TILE_THREAD_IDX == 0)
+        scratch = adj_reg.data[0];
+    WP_TILE_SYNC();
+#endif
+
+    auto a_reg = a.copy_to_register();
+    auto b_reg = b.copy_to_register();
+    auto adj_a_reg = tile_register_like<TileA>();
+    auto adj_b_reg = tile_register_like<TileB>();
+
+    using Layout = typename decltype(a_reg)::Layout;
+
+    WP_PRAGMA_UNROLL
+    for (int i = 0; i < Layout::NumRegs; ++i) {
+        const int linear = Layout::linear_from_register(i);
+        if (!Layout::valid(linear))
+            break;
+
+        adj_a_reg.data[i] += scratch * b_reg.data[i];
+        adj_b_reg.data[i] += scratch * a_reg.data[i];
+    }
+
+    adj_a.grad_add(adj_a_reg);
+    adj_b.grad_add(adj_b_reg);
+}
+
+// Adjoint for tile_axpy: dest += alpha * src
+// adj_src   += adj_dest * alpha       (per-register, no reduction)
+// adj_alpha += tile_dot(adj_dest, src) (cross-thread reduction via tile_dot)
+template <typename TileDest, typename TileSrc, typename AdjTileDest, typename AdjTileSrc>
+CUDA_CALLABLE void adj_tile_axpy(
+    decltype(tensordot(typename TileDest::Type {}, typename TileDest::Type {})) alpha,
+    TileSrc& src,
+    TileDest& dest,
+    decltype(tensordot(typename TileDest::Type {}, typename TileDest::Type {}))& adj_alpha,
+    AdjTileSrc& adj_src,
+    AdjTileDest& adj_dest
+)
+{
+    auto adj_dest_reg = adj_dest.grad_to_register();
+    auto src_reg = src.copy_to_register();
+    auto adj_src_reg = tile_register_like<TileSrc>();
+
+    using Layout = typename decltype(adj_dest_reg)::Layout;
+
+    WP_PRAGMA_UNROLL
+    for (int i = 0; i < Layout::NumRegs; ++i) {
+        const int linear = Layout::linear_from_register(i);
+        if (!Layout::valid(linear))
+            break;
+
+        adj_src_reg.data[i] += adj_dest_reg.data[i] * alpha;
+    }
+
+    adj_src.grad_add(adj_src_reg);
+
+    // adj_alpha needs a cross-thread reduction: dot(adj_dest, src).
+    // tile_dot returns a 1-element tile; only thread 0 holds the valid
+    // value, matching the convention that adj_alpha is a per-thread scalar
+    // flowing into adj_tile_extract (which uses atomic_add for shared tiles).
+    auto dot_result = tile_dot(adj_dest_reg, src_reg);
+    if (WP_TILE_THREAD_IDX == 0)
+        adj_alpha += dot_result.data[0];
 }
 
 // axis-specific sum
@@ -733,30 +1008,20 @@ template <typename Tile> auto tile_max(Tile& t) { return tile_reduce(max, t); }
 
 template <typename Tile, typename AdjTile> void adj_tile_max(Tile& t, Tile& adj_t, AdjTile& adj_ret)
 {
-    // todo: not implemented
+    // MISSINGADJOINT: subgradient: route adj_ret to the index of the maximum element
 }
 
 template <typename Tile> auto tile_min(Tile& t) { return tile_reduce(min, t); }
 
 template <typename Tile, typename AdjTile> void adj_tile_min(Tile& t, Tile& adj_t, AdjTile& adj_ret)
 {
-    // todo: not implemented
+    // MISSINGADJOINT: subgradient: route adj_ret to the index of the minimum element
 }
 
 
 template <typename Tile> auto tile_argmax(Tile& t) { return tile_arg_reduce(max, argmax_tracker, t); }
 
-template <typename Tile, typename AdjTile> void adj_tile_argmax(Tile& t, Tile& adj_t, AdjTile& adj_ret)
-{
-    // todo: not implemented
-}
-
 template <typename Tile> auto tile_argmin(Tile& t) { return tile_arg_reduce(min, argmin_tracker, t); }
-
-template <typename Tile, typename AdjTile> void adj_tile_argmin(Tile& t, Tile& adj_t, AdjTile& adj_ret)
-{
-    // todo: not implemented
-}
 
 
 }  // namespace wp

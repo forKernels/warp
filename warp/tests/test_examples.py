@@ -33,12 +33,11 @@ from typing import Any
 
 import warp as wp
 import warp.tests.unittest_utils
-
-# from warp._src.utils import check_p2p  # needed by commented-out FEM tests
 from warp.tests.unittest_utils import (
     USD_AVAILABLE,
     add_function_test,
     get_selected_cuda_test_devices,
+    get_selected_cuda_test_devices_with_mempool,
     get_test_devices,
     sanitize_identifier,
 )
@@ -184,6 +183,7 @@ def add_example_test(
 
 
 cuda_test_devices = get_selected_cuda_test_devices(mode="basic")  # Don't test on multiple GPUs to save time
+cuda_test_devices_with_mempool = get_selected_cuda_test_devices_with_mempool(mode="basic")
 test_devices = get_test_devices(mode="basic")
 
 # NOTE: To give the parallel test runner more opportunities to parallelize test cases,
@@ -256,12 +256,20 @@ add_example_test(
     devices=test_devices,
     test_options={"headless": True, "num_frames": 1000, "torch_required": True},
 )
+add_example_test(TestCoreExamples, name="core.example_custom_allocator", devices=cuda_test_devices)
 add_example_test(TestCoreExamples, name="core.example_wave", devices=test_devices)
 add_example_test(
     TestCoreExamples,
     name="core.example_fft_poisson_navier_stokes_2d",
     devices=cuda_test_devices,
     test_options={"headless": True, "num_steps": 100, "sim_substeps": 10},
+)
+add_example_test(
+    TestCoreExamples,
+    name="core.example_fdtd_3d",
+    devices=test_devices,
+    test_options={"headless": True, "num_steps": 100, "steps_per_frame": 10},
+    test_options_cpu={"resolution": 64, "num_steps": 30},
 )
 
 
@@ -279,7 +287,7 @@ add_example_test(
 add_example_test(
     TestOptimExamples,
     name="optim.example_fluid_checkpoint",
-    devices=cuda_test_devices,
+    devices=cuda_test_devices_with_mempool,
     test_options={"headless": True, "train_iters": 5, "num_frames": 300, "pillow_required": True},
 )
 add_example_test(
@@ -291,151 +299,9 @@ add_example_test(
 add_example_test(
     TestOptimExamples,
     name="optim.example_navier_stokes_perturbation",
-    devices=cuda_test_devices,
+    devices=cuda_test_devices_with_mempool,
     test_options={"headless": True, "train_iters": 5, "lead_steps": 5, "spin_up_steps": 10},
 )
-
-
-# FEM example tests disabled — suspected correlation with CI/CD failures
-# class TestFemExamples(unittest.TestCase):
-#     pass
-#
-#
-# class TestFemDiffusionExamples(unittest.TestCase):
-#     pass
-#
-#
-# # MGPU tests may fail on systems where P2P transfers are misconfigured
-# if check_p2p():
-#     add_example_test(
-#         TestFemDiffusionExamples,
-#         name="fem.example_diffusion_mgpu",
-#         devices=get_selected_cuda_test_devices(mode="basic"),
-#         test_options={"headless": True},
-#     )
-#
-# add_example_test(
-#     TestFemExamples,
-#     name="fem.example_apic_fluid",
-#     devices=get_selected_cuda_test_devices(mode="basic"),
-#     test_options={"num_frames": 5, "voxel_size": 2.0},
-# )
-# add_example_test(
-#     TestFemExamples,
-#     name="fem.example_adaptive_grid",
-#     devices=get_selected_cuda_test_devices(mode="basic"),
-#     test_options={"headless": True, "div_conforming": True},
-# )
-#
-# # The following examples do not need CUDA
-# add_example_test(
-#     TestFemDiffusionExamples,
-#     name="fem.example_diffusion",
-#     devices=test_devices,
-#     test_options={"resolution": 10, "mesh": "tri", "headless": True},
-# )
-# add_example_test(
-#     TestFemDiffusionExamples, name="fem.example_diffusion_3d", devices=test_devices, test_options={"headless": True}
-# )
-# add_example_test(
-#     TestFemExamples,
-#     name="fem.example_deformed_geometry",
-#     devices=test_devices,
-#     test_options={"resolution": 10, "mesh": "tri", "headless": True},
-# )
-# add_example_test(
-#     TestFemExamples,
-#     name="fem.example_convection_diffusion",
-#     devices=test_devices,
-#     test_options={"resolution": 20, "headless": True},
-# )
-# add_example_test(
-#     TestFemExamples,
-#     name="fem.example_burgers",
-#     devices=test_devices,
-#     test_options={"resolution": 20, "num_frames": 25, "degree": 1, "headless": True},
-# )
-# add_example_test(
-#     TestFemExamples,
-#     name="fem.example_convection_diffusion_dg",
-#     devices=test_devices,
-#     test_options={"resolution": 20, "num_frames": 25, "headless": True},
-# )
-# add_example_test(
-#     TestFemExamples,
-#     name="fem.example_mixed_elasticity",
-#     devices=test_devices,
-#     test_options={"nonconforming_stresses": True, "mesh": "quad", "headless": True},
-# )
-# add_example_test(
-#     TestFemExamples, name="fem.example_stokes_transfer", devices=test_devices, test_options={"headless": True}
-# )
-# add_example_test(
-#     TestFemExamples,
-#     name="fem.example_stokes",
-#     devices=test_devices,
-#     test_options={"resolution": 10, "nonconforming_pressures": True, "headless": True},
-# )
-# add_example_test(
-#     TestFemExamples,
-#     name="fem.example_navier_stokes",
-#     devices=test_devices,
-#     test_options={"num_frames": 101, "resolution": 10, "tri_mesh": True, "headless": True},
-# )
-# add_example_test(
-#     TestFemExamples,
-#     name="fem.example_streamlines",
-#     devices=get_selected_cuda_test_devices(),
-#     test_options={"headless": True},
-# )
-# add_example_test(
-#     TestFemExamples,
-#     name="fem.example_distortion_energy",
-#     devices=get_selected_cuda_test_devices(),
-#     test_options={"headless": True, "resolution": 16},
-# )
-# add_example_test(
-#     TestFemExamples,
-#     name="fem.example_magnetostatics",
-#     devices=test_devices,
-#     test_options={"headless": True, "resolution": 16},
-# )
-# add_example_test(
-#     TestFemExamples,
-#     name="fem.example_nonconforming_contact",
-#     devices=test_devices,
-#     test_options={"headless": True, "resolution": 16, "num_steps": 2},
-# )
-# add_example_test(
-#     TestFemExamples,
-#     name="fem.example_elastic_shape_optimization",
-#     devices=cuda_test_devices,
-#     test_options={"num_iters": 5, "headless": True},
-# )
-# add_example_test(
-#     TestFemExamples,
-#     name="fem.example_darcy_ls_optimization",
-#     devices=cuda_test_devices,
-#     test_options={"num_iters": 5, "resolution": 25, "headless": True},
-# )
-# add_example_test(
-#     TestFemExamples,
-#     name="fem.example_taylor_green",
-#     devices=cuda_test_devices,
-#     test_options={"num_frames": 10, "resolution": 10, "headless": True},
-# )
-# add_example_test(
-#     TestFemExamples,
-#     name="fem.example_shallow_water",
-#     devices=cuda_test_devices,
-#     test_options={"num_frames": 10, "resolution": 10, "headless": True},
-# )
-# add_example_test(
-#     TestFemExamples,
-#     name="fem.example_kelvin_helmholtz",
-#     devices=cuda_test_devices,
-#     test_options={"num_frames": 25, "resolution": 20, "headless": True},
-# )
 
 
 class TestTileExamples(unittest.TestCase):

@@ -14,8 +14,6 @@ import warp._src.context
 if TYPE_CHECKING:
     import torch
 
-_wp_module_name_ = "warp.torch"
-
 
 # return the warp device corresponding to a torch device
 def device_from_torch(torch_device: torch.device | str) -> warp.Device:
@@ -85,6 +83,7 @@ def dtype_to_torch(warp_dtype):
 
         dtype_to_torch.type_map = {
             warp.float16: torch.float16,
+            warp.bfloat16: torch.bfloat16,
             warp.float32: torch.float32,
             warp.float64: torch.float64,
             warp.int8: torch.int8,
@@ -111,8 +110,8 @@ def dtype_from_torch(torch_dtype):
 
     Args:
         torch_dtype: A ``torch.dtype`` that has a corresponding Warp data type.
-            Currently ``torch.bfloat16``, ``torch.complex64``, and
-            ``torch.complex128`` are not supported.
+            Currently ``torch.complex64`` and ``torch.complex128`` are not
+            supported.
 
     Raises:
         TypeError: Unable to find a corresponding Warp data type.
@@ -123,6 +122,7 @@ def dtype_from_torch(torch_dtype):
 
         dtype_from_torch.type_map = {
             torch.float16: warp.float16,
+            torch.bfloat16: warp.bfloat16,
             torch.float32: warp.float32,
             torch.float64: warp.float64,
             torch.int8: warp.int8,
@@ -132,7 +132,6 @@ def dtype_from_torch(torch_dtype):
             torch.uint8: warp.uint8,
             torch.bool: warp.bool,
             # currently unsupported by Warp
-            # torch.bfloat16:
             # torch.complex64:
             # torch.complex128:
         }
@@ -155,6 +154,7 @@ def dtype_is_compatible(torch_dtype, warp_dtype) -> bool:
             torch.float64: {warp.float64},
             torch.float32: {warp.float32},
             torch.float16: {warp.float16},
+            torch.bfloat16: {warp.bfloat16},
             # allow aliasing integer tensors as signed or unsigned integer arrays
             torch.int64: {warp.int64, warp.uint64},
             torch.int32: {warp.int32, warp.uint32},
@@ -163,7 +163,6 @@ def dtype_is_compatible(torch_dtype, warp_dtype) -> bool:
             torch.uint8: {warp.uint8, warp.int8},
             torch.bool: {warp.bool, warp.uint8, warp.int8},
             # currently unsupported by Warp
-            # torch.bfloat16:
             # torch.complex64:
             # torch.complex128:
         }
@@ -186,25 +185,34 @@ dtype_to_torch.type_map = None
 dtype_is_compatible.compatible_sets = None
 
 
-# wrap a torch tensor to a wp array, data is not copied
+# wrap a PyTorch tensor to a wp.array, data is not copied
 def from_torch(
     t: torch.Tensor,
     dtype: type | None = None,
     requires_grad: bool | None = None,
     grad=None,
     return_ctype: bool = False,
+    retain_grad: bool = False,
 ) -> warp.array | warp._src.types.array_t:
-    """Convert a Torch tensor to a Warp array without copying the data.
+    """Convert a PyTorch tensor to a Warp array without copying the data.
+
+    The resulting Warp array aliases the PyTorch tensor's storage, so mutations
+    through either view are visible from the other.
+    Scalar Warp dtypes preserve the PyTorch tensor's shape and strides. Vector
+    and matrix Warp dtypes consume trailing component dimensions, and those
+    trailing dimensions must be contiguous.
 
     Args:
-        t: The torch tensor to wrap.
-        dtype: The target data type of the resulting Warp array. Defaults to the tensor value type mapped to a Warp array value type.
+        t: The PyTorch tensor to wrap.
+        dtype: The target data type of the resulting Warp array. Defaults to the
+          tensor value type mapped to a Warp array value type.
         requires_grad: Whether the resulting array should wrap the tensor's gradient,
           if it exists (the grad tensor will be allocated otherwise). Defaults to the tensor's ``requires_grad`` value.
-        grad: Optional gradient array to attach to the result. Can be a Warp array or Torch tensor.
+        grad: Optional gradient array to attach to the result. Can be a Warp array or PyTorch tensor.
           If not provided and ``requires_grad`` is True, the tensor's gradient will be wrapped or allocated.
         return_ctype: Whether to return a low-level array descriptor instead of a ``wp.array`` object (faster).
           The descriptor can be passed to Warp kernels.
+        retain_grad: Whether to preserve gradients during backward instead of zeroing after read.
 
     Returns:
         The wrapped array or array descriptor.
@@ -229,12 +237,14 @@ def from_torch(
         # ensure inner shape matches
         if dtype_dims > len(shape) or dtype_shape != shape[-dtype_dims:]:
             raise RuntimeError(
-                f"Could not convert Torch tensor with shape {shape} to Warp array with dtype={dtype}, ensure that source inner shape is {dtype_shape}"
+                f"Could not convert PyTorch tensor with shape {shape} to Warp array with dtype={dtype}, "
+                f"ensure that source inner shape is {dtype_shape}"
             )
         # ensure inner strides are contiguous
         if strides[-1] != ctype_size or (dtype_dims > 1 and strides[-2] != ctype_size * dtype_shape[-1]):
             raise RuntimeError(
-                f"Could not convert Torch tensor with shape {shape} to Warp array with dtype={dtype}, because the source inner strides are not contiguous"
+                f"Could not convert PyTorch tensor with shape {shape} to Warp array with dtype={dtype}, "
+                "because the source inner strides are not contiguous"
             )
         # trim shape and strides
         shape = tuple(shape[:-dtype_dims]) or (1,)
@@ -304,6 +314,7 @@ def from_torch(
             copy=False,
             grad=grad,
             requires_grad=requires_grad,
+            retain_grad=retain_grad,
         )
 
         # save a reference to the source tensor, otherwise it may get deallocated
@@ -313,7 +324,11 @@ def from_torch(
 
 
 def to_torch(a: warp.array, requires_grad: bool | None = None):
-    """Convert a Warp array to a Torch tensor without copying the data.
+    """Convert a Warp array to a PyTorch tensor without copying the data.
+
+    The returned PyTorch tensor aliases the Warp array's storage. Clone the
+    tensor if PyTorch must retain those values after Warp may modify or zero the
+    underlying array.
 
     Args:
         a: The Warp array to convert.
@@ -322,7 +337,7 @@ def to_torch(a: warp.array, requires_grad: bool | None = None):
           ``requires_grad`` value.
 
     Returns:
-        torch.Tensor: The converted tensor.
+        torch.Tensor: The converted PyTorch tensor.
     """
     import torch  # noqa: PLC0415
 
@@ -332,6 +347,20 @@ def to_torch(a: warp.array, requires_grad: bool | None = None):
     # Torch does not support structured arrays
     if isinstance(a.dtype, warp._src.codegen.Struct):
         raise RuntimeError("Cannot convert structured Warp arrays to Torch.")
+
+    # bfloat16 is not representable via __array_interface__ or __cuda_array_interface__
+    # (it exposes as uint16), so use DLPack for a correct dtype round-trip.
+    # This also covers compound types (vectors/matrices) whose scalar type is bfloat16.
+    scalar_type = getattr(a.dtype, "_wp_scalar_type_", a.dtype)
+    if scalar_type is warp.bfloat16:
+        t = torch.from_dlpack(warp.to_dlpack(a))
+        t.requires_grad = requires_grad
+        if requires_grad and a.requires_grad:
+            t.grad = torch.from_dlpack(warp.to_dlpack(a.grad))
+            t.grad._warp_grad_array = a.grad
+        # prevent GC of the Warp array while the tensor is alive
+        t._warp_array = a
+        return t
 
     if a.device.is_cpu:
         # Torch has an issue wrapping CPU objects
@@ -359,7 +388,13 @@ def to_torch(a: warp.array, requires_grad: bool | None = None):
 
 
 def stream_from_torch(stream_or_device=None):
-    """Convert from a Torch CUDA stream to a Warp CUDA stream."""
+    """Convert from a Torch CUDA stream to a Warp CUDA stream.
+
+    Streams created using ``torch.cuda.Stream()`` are non-blocking and the returned
+    ``warp.Stream`` inherits that behavior.
+    When using those streams to run Warp operations, ensure that Warp-owned resources are not garbage-collected while work on the non-blocking stream is still pending.
+    See :ref:`nonblocking_streams` for details and mitigation strategies.
+    """
     import torch  # noqa: PLC0415
 
     if isinstance(stream_or_device, torch.cuda.Stream):
@@ -379,7 +414,13 @@ def stream_from_torch(stream_or_device=None):
 
 
 def stream_to_torch(stream_or_device=None):
-    """Convert from a Warp CUDA stream to a Torch CUDA stream."""
+    """Convert from a Warp CUDA stream to a Torch CUDA stream.
+
+    Streams created using ``warp.Stream()`` are blocking and the returned PyTorch ``ExternalStream`` inherits that behavior.
+    This means PyTorch operations on the returned stream will implicitly synchronize
+    with the CUDA default stream, matching the default Warp behavior.
+    See :ref:`nonblocking_streams` for background on blocking vs. non-blocking streams.
+    """
     import torch  # noqa: PLC0415
 
     if isinstance(stream_or_device, warp.Stream):

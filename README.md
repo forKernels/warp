@@ -7,20 +7,49 @@
 
 # NVIDIA Warp
 
-**[Documentation](https://nvidia.github.io/warp/)** | [Changelog](https://github.com/NVIDIA/warp/blob/main/CHANGELOG.md)
+**[Documentation](https://nvidia.github.io/warp/stable/)** | [Changelog](https://github.com/NVIDIA/warp/blob/main/CHANGELOG.md)
 
-Warp is a Python framework for writing high-performance simulation and graphics code. Warp takes
+Warp is a Python framework for GPU-accelerated simulation, robotics, and machine learning. Warp takes
 regular Python functions and JIT compiles them to efficient kernel code that can run on the CPU or GPU.
 
-Warp is designed for [spatial computing](https://en.wikipedia.org/wiki/Spatial_computing)
-and comes with a rich set of primitives that make it easy to write
-programs for physics simulation, perception, robotics, and geometry processing. In addition, Warp kernels
-are differentiable and can be used as part of machine-learning pipelines with frameworks such as PyTorch, JAX and Paddle.
+Warp comes with a rich set of primitives for physics simulation, robotics, geometry processing,
+and more. Warp kernels are differentiable and can be used as part of machine-learning pipelines
+with frameworks such as PyTorch, JAX and Paddle.
 
 <div align="center">
     <img src="https://github.com/NVIDIA/warp/raw/main/docs/img/header.jpg">
     <p><i>A selection of physical simulations computed with Warp</i></p>
 </div>
+
+## Quick Start
+
+Simulate one million particles under gravitational attraction, in 20 lines:
+
+```python
+import warp as wp
+import numpy as np
+
+num_particles = 1_000_000
+dt = 0.01
+
+@wp.kernel
+def gravity_step(pos: wp.array[wp.vec3], vel: wp.array[wp.vec3]):
+    i = wp.tid()
+    position = pos[i]
+    dist_sq = wp.length_sq(position) + 0.01  # softened distance
+    acc = -1000.0 / dist_sq * wp.normalize(position)  # gravitational pull toward origin
+    vel[i] = vel[i] + acc * dt
+    pos[i] = pos[i] + vel[i] * dt
+
+rng = np.random.default_rng(42)
+positions = wp.array(rng.normal(size=(num_particles, 3)), dtype=wp.vec3)
+velocities = wp.array(rng.normal(size=(num_particles, 3)), dtype=wp.vec3)
+
+for _ in range(100):
+    wp.launch(gravity_step, dim=num_particles, inputs=[positions, velocities])
+
+print(positions.numpy())
+```
 
 ## Installing
 
@@ -36,36 +65,24 @@ pip install warp-lang
 You can also use `pip install warp-lang[examples]` to install additional dependencies for running examples and USD-related features.
 
 For nightly builds, conda, CUDA 13 builds, building from source, and CUDA driver requirements, see the
-[Installation Guide](https://nvidia.github.io/warp/user_guide/installation.html).
+[Installation Guide](https://nvidia.github.io/warp/stable/user_guide/installation.html).
 
 ## Tutorial Notebooks
 
-The [NVIDIA Accelerated Computing Hub](https://github.com/NVIDIA/accelerated-computing-hub) contains the current,
-actively maintained set of Warp tutorials:
+The [NVIDIA Accelerated Computing Hub](https://github.com/NVIDIA/accelerated-computing-hub/blob/main/tutorials/warp/README.md) also hosts Warp
+tutorial notebooks that can be opened in Colab:
 
 | Notebook | Colab Link |
 |----------|------------|
-| [Introduction to NVIDIA Warp](https://github.com/NVIDIA/accelerated-computing-hub/blob/32fe3d5a448446fd52c14a6726e1b867cbfed2d9/Accelerated_Python_User_Guide/notebooks/Chapter_12_Intro_to_NVIDIA_Warp.ipynb) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/NVIDIA/accelerated-computing-hub/blob/32fe3d5a448446fd52c14a6726e1b867cbfed2d9/Accelerated_Python_User_Guide/notebooks/Chapter_12_Intro_to_NVIDIA_Warp.ipynb) |
-| [GPU-Accelerated Ising Model Simulation in NVIDIA Warp](https://github.com/NVIDIA/accelerated-computing-hub/blob/32fe3d5a448446fd52c14a6726e1b867cbfed2d9/Accelerated_Python_User_Guide/notebooks/Chapter_12.1_IsingModel_In_Warp.ipynb) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/NVIDIA/accelerated-computing-hub/blob/32fe3d5a448446fd52c14a6726e1b867cbfed2d9/Accelerated_Python_User_Guide/notebooks/Chapter_12.1_IsingModel_In_Warp.ipynb) |
-
-Additionally, several notebooks in the [notebooks](https://github.com/NVIDIA/warp/tree/main/notebooks) directory
-provide additional examples and cover key Warp features:
-
-| Notebook | Colab Link |
-|----------|------------|
-| [Warp Core Tutorial: Basics](https://github.com/NVIDIA/warp/blob/main/notebooks/core_01_basics.ipynb) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/NVIDIA/warp/blob/main/notebooks/core_01_basics.ipynb) |
-| [Warp Core Tutorial: Generics](https://github.com/NVIDIA/warp/blob/main/notebooks/core_02_generics.ipynb) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/NVIDIA/warp/blob/main/notebooks/core_02_generics.ipynb) |
-| [Warp Core Tutorial: Points](https://github.com/NVIDIA/warp/blob/main/notebooks/core_03_points.ipynb) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/NVIDIA/warp/blob/main/notebooks/core_03_points.ipynb) |
-| [Warp Core Tutorial: Meshes](https://github.com/NVIDIA/warp/blob/main/notebooks/core_04_meshes.ipynb) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/NVIDIA/warp/blob/main/notebooks/core_04_meshes.ipynb) |
-| [Warp Core Tutorial: Volumes](https://github.com/NVIDIA/warp/blob/main/notebooks/core_05_volumes.ipynb) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/NVIDIA/warp/blob/main/notebooks/core_05_volumes.ipynb) |
-| [Warp PyTorch Tutorial: Basics](https://github.com/NVIDIA/warp/blob/main/notebooks/pytorch_01_basics.ipynb) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/NVIDIA/warp/blob/main/notebooks/pytorch_01_basics.ipynb) |
-| [Warp PyTorch Tutorial: Custom Operators](https://github.com/NVIDIA/warp/blob/main/notebooks/pytorch_02_custom_operators.ipynb) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/NVIDIA/warp/blob/main/notebooks/pytorch_02_custom_operators.ipynb) |
+| [01. Introduction to NVIDIA Warp](https://github.com/NVIDIA/accelerated-computing-hub/blob/main/tutorials/warp/notebooks/01__intro_to_warp.ipynb) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/NVIDIA/accelerated-computing-hub/blob/main/tutorials/warp/notebooks/01__intro_to_warp.ipynb) |
+| [02. Ising Model](https://github.com/NVIDIA/accelerated-computing-hub/blob/main/tutorials/warp/notebooks/02__ising_model.ipynb) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/NVIDIA/accelerated-computing-hub/blob/main/tutorials/warp/notebooks/02__ising_model.ipynb) |
+| [03. 2D Navier-Stokes Solver](https://github.com/NVIDIA/accelerated-computing-hub/blob/main/tutorials/warp/notebooks/03__navier_stokes_solver.ipynb) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/NVIDIA/accelerated-computing-hub/blob/main/tutorials/warp/notebooks/03__navier_stokes_solver.ipynb) |
+| [04. Differentiable Simulations in Warp](https://github.com/NVIDIA/accelerated-computing-hub/blob/main/tutorials/warp/notebooks/04__differentiable_navier_stokes_solver.ipynb) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/NVIDIA/accelerated-computing-hub/blob/main/tutorials/warp/notebooks/04__differentiable_navier_stokes_solver.ipynb) |
 
 ## Running Examples
 
-The [warp/examples](https://github.com/NVIDIA/warp/tree/main/warp/examples) directory contains a number of scripts categorized under subdirectories
-that show how to implement various simulation methods using the Warp API.
-Most examples will generate USD files containing time-sampled animations in the current working directory.
+The [warp/examples](https://github.com/NVIDIA/warp/tree/main/warp/examples) directory contains examples
+covering physics simulation, geometry processing, optimization, and tile-based GPU programming.
 Before running examples, install the optional example dependencies using:
 
 ```text
@@ -82,20 +99,12 @@ Examples can be run from the command-line as follows:
 python -m warp.examples.<example_subdir>.<example>
 ```
 
+Most examples can be run on either the CPU or a CUDA-capable device, but a handful require a CUDA-capable device. These are marked at the top of the example script. Some examples generate USD files containing time-sampled animations in the current working directory. These can be viewed in Pixar's UsdView, Blender, or any USD-compatible viewer.
+
 To browse the example source code, you can open the directory where the files are located like this:
 
 ```text
 python -m warp.examples.browse
-```
-
-Most examples can be run on either the CPU or a CUDA-capable device, but a handful require a CUDA-capable device. These are marked at the top of the example script.
-
-USD files can be viewed or rendered inside [NVIDIA Omniverse](https://developer.nvidia.com/omniverse), Pixar's UsdView, and Blender. Note that Preview in macOS is not recommended as it has limited support for time-sampled animations.
-
-Built-in unit tests can be run from the command-line as follows:
-
-```text
-python -m warp.tests
 ```
 
 ### warp/examples/core
@@ -140,9 +149,11 @@ python -m warp.tests
         </tr>
         <tr>
             <td width="25%"><a href="https://github.com/NVIDIA/warp/blob/main/warp/examples/core/example_fft_poisson_navier_stokes_2d.py"><img src="https://media.githubusercontent.com/media/NVIDIA/warp/refs/heads/main/docs/img/examples/core_fft_poisson_navier_stokes_2d.png"></a></td>
+            <td width="25%"><a href="https://github.com/NVIDIA/warp/blob/main/warp/examples/core/example_fdtd_3d.py"><img src="https://media.githubusercontent.com/media/NVIDIA/warp/refs/heads/main/docs/img/examples/core_fdtd_3d.png"></a></td>
         </tr>
         <tr>
             <td align="center">2-D incompressible turbulence in a periodic box</td>
+            <td align="center">3-D FDTD Luneburg lens</td>
         </tr>
     </tbody>
 </table>
@@ -233,6 +244,7 @@ python -m warp.tests
 Please see the following resources for additional background on Warp:
 
 * [Product Page](https://developer.nvidia.com/warp-python)
+* [How to Use NVIDIA Warp to Build GPU-Accelerated Computational Physics Simulations](https://www.nvidia.com/en-us/on-demand/session/gtc26-dlit81837/) (GTC 2026 tutorial)
 * [SIGGRAPH 2024 Course Slides](https://dl.acm.org/doi/10.1145/3664475.3664543)
 * [GTC 2024 Presentation](https://www.nvidia.com/en-us/on-demand/session/gtc24-s63345/)
 * [GTC 2022 Presentation](https://www.nvidia.com/en-us/on-demand/session/gtcspring22-s41599)
@@ -241,7 +253,7 @@ Please see the following resources for additional background on Warp:
 
 ## Support
 
-See the [FAQ](https://nvidia.github.io/warp/user_guide/faq.html) for common questions.
+See the [FAQ](https://nvidia.github.io/warp/stable/user_guide/faq.html) for common questions.
 
 Problems, questions, and feature requests can be opened on [GitHub Issues](https://github.com/NVIDIA/warp/issues).
 
@@ -250,7 +262,7 @@ For inquiries not suited for GitHub Issues, please email <warp-python@nvidia.com
 ## Contributing
 
 Contributions and pull requests from the community are welcome.
-Please see the [Contribution Guide](https://nvidia.github.io/warp/user_guide/contribution_guide.html) for more
+Please see the [Contribution Guide](https://github.com/NVIDIA/warp/blob/main/CONTRIBUTING.md) for more
 information on contributing to the development of Warp.
 
 ## License
@@ -260,6 +272,24 @@ Please see [LICENSE.md](https://github.com/NVIDIA/warp/blob/main/LICENSE.md) for
 
 This project will download and install additional third-party open source software projects.
 Review the license terms of these open source projects before use.
+
+### Building from Source
+
+When building Warp from source using the `build_lib.py` script, the build process automatically
+downloads [NVIDIA libmathdx](https://developer.nvidia.com/cublasdx-downloads). Pre-built Warp
+packages (e.g., from PyPI) already include libmathdx statically linked into the library binaries.
+In both cases, libmathdx is governed by the
+[NVIDIA Software License Agreement](https://github.com/NVIDIA/warp/blob/main/licenses/libmathdx-LICENSE.txt).
+
+NOTICE AND DISCLAIMER: This software automatically retrieves, accesses or interacts with external
+materials. Those retrieved materials are not distributed with this software and are governed solely
+by separate terms, conditions and licenses. You are solely responsible for finding, reviewing and
+complying with all applicable terms, conditions, and licenses, and for verifying the security,
+integrity and suitability of any retrieved materials for your specific use case. This software is
+provided "AS IS", without warranty of any kind. The author makes no representations or warranties
+regarding any retrieved materials, and assumes no liability for any losses, damages, liabilities or
+legal consequences from your use or inability to use this software or any retrieved materials. Use
+this software and the retrieved materials at your own risk.
 
 ## Publications & Citation
 

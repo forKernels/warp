@@ -22,7 +22,6 @@ These modules must be explicitly imported (e.g., ``import warp.autograd``).
 
 - :mod:`warp.autograd`
 - :mod:`warp.fem`
-- :mod:`warp.jax_experimental`
 - :mod:`warp.optim`
 - :mod:`warp.render`
 - :mod:`warp.sparse`
@@ -38,6 +37,7 @@ Type Annotations
    Float
    Int
    Scalar
+   ref
 
 Data Types
 ----------
@@ -49,10 +49,12 @@ Scalars
    :nosignatures:
    :toctree: _generated
 
+   bfloat16
    bool
    float16
    float32
    float64
+   handle
    int8
    int16
    int32
@@ -184,6 +186,7 @@ Arrays
    array4d
    fixedarray
    tile
+   tile_stack
    clone
    copy
    empty
@@ -221,8 +224,6 @@ Spatial Acceleration
    BvhQueryTiled
    HashGrid
    HashGridQuery
-   HashGridQueryD
-   HashGridQueryH
    Mesh
    MeshQueryAABB
    MeshQueryAABBTiled
@@ -274,6 +275,7 @@ Kernel Programming
    WarpCodegenKeyError
    WarpCodegenTypeError
    WarpCodegenValueError
+   address_of
    func
    func_grad
    func_native
@@ -319,6 +321,7 @@ Device Management
 
    Device
    ScopedDevice
+   can_access
    get_cuda_device
    get_cuda_device_count
    get_cuda_devices
@@ -383,9 +386,15 @@ CUDA Memory Management
    :nosignatures:
    :toctree: _generated
 
+   Allocator
+   CudaManagedAllocator
+   MemoryKind
+   ScopedAllocator
    ScopedMempool
    ScopedMempoolAccess
    ScopedPeerAccess
+   get_cuda_max_cluster_dim
+   get_device_allocator
    get_mempool_release_threshold
    get_mempool_used_mem_current
    get_mempool_used_mem_high
@@ -395,24 +404,30 @@ CUDA Memory Management
    is_mempool_supported
    is_peer_access_enabled
    is_peer_access_supported
+   set_cuda_allocator
+   set_device_allocator
    set_mempool_access_enabled
    set_mempool_enabled
    set_mempool_release_threshold
    set_peer_access_enabled
 
-CUDA Graph Management
----------------------
+Graph Management
+----------------
 
 .. autosummary::
    :nosignatures:
    :toctree: _generated
 
+   CaptureMode
+   Graph
    ScopedCapture
    capture_begin
    capture_debug_dot_print
    capture_end
    capture_if
    capture_launch
+   capture_load
+   capture_save
    capture_while
    is_conditional_graph_supported
 
@@ -433,8 +448,10 @@ Profiling
    :nosignatures:
    :toctree: _generated
 
+   ScopedMemoryTracker
    ScopedTimer
    TimingResult
+   print_memory_report
    timing_begin
    timing_end
    timing_print
@@ -452,6 +469,34 @@ Timing Flags
    TIMING_KERNEL_BUILTIN
    TIMING_MEMCPY
    TIMING_MEMSET
+
+CUDA Profiler Control
+^^^^^^^^^^^^^^^^^^^^^
+
+.. autosummary::
+   :nosignatures:
+   :toctree: _generated
+
+   ScopedCudaProfiler
+   cuda_profiler_start
+   cuda_profiler_stop
+
+Logging
+-------
+
+.. autosummary::
+   :nosignatures:
+   :toctree: _generated
+
+   Logger
+   ScopedLogLevel
+   ScopedLogger
+   get_logger
+   set_logger
+   LOG_DEBUG
+   LOG_ERROR
+   LOG_INFO
+   LOG_WARNING
 
 NumPy Interop
 -------------
@@ -481,11 +526,16 @@ JAX Interop
    :nosignatures:
    :toctree: _generated
 
+   JaxCallableGraphMode
+   JaxModulePreloadMode
+   clear_jax_callable_graph_cache
    device_from_jax
    device_to_jax
    dtype_from_jax
    dtype_to_jax
    from_jax
+   jax_callable
+   jax_kernel
    to_jax
 
 PyTorch Interop
@@ -561,6 +611,15 @@ Constants
    phi
    pi
    tau
+
+Configuration Modes
+-------------------
+
+.. autosummary::
+   :nosignatures:
+   :toctree: _generated
+
+   DeterministicMode
 
 Misc
 ----

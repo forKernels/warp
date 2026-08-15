@@ -17,8 +17,6 @@ from warp._src.thirdparty.dlpack import (
     _c_str_dltensor,
 )
 
-_wp_module_name_ = "warp.dlpack"
-
 _c_str_used_dltensor = b"used_dltensor"
 
 PyMem_RawMalloc = ctypes.pythonapi.PyMem_RawMalloc
@@ -139,6 +137,8 @@ def dtype_to_dlpack(wp_dtype) -> DLDataType:
         return (DLDataTypeCode.kDLUInt, 64, 1)
     elif wp_dtype == warp.float16:
         return (DLDataTypeCode.kDLFloat, 16, 1)
+    elif wp_dtype == warp.bfloat16:
+        return (DLDataTypeCode.kDLBfloat, 16, 1)
     elif wp_dtype == warp.float32:
         return (DLDataTypeCode.kDLFloat, 32, 1)
     elif wp_dtype == warp.float64:
@@ -153,6 +153,8 @@ def dtype_from_dlpack(dl_dtype):
 
     if dl_dtype == (DLDataTypeCode.kDLUInt, 1):
         raise RuntimeError("Warp does not support bit boolean types")
+    elif dl_dtype == (DLDataTypeCode.kDLBool, 8):
+        return warp._src.types.bool
     elif dl_dtype == (DLDataTypeCode.kDLInt, 8):
         return warp._src.types.int8
     elif dl_dtype == (DLDataTypeCode.kDLInt, 16):
@@ -171,6 +173,8 @@ def dtype_from_dlpack(dl_dtype):
         return warp._src.types.uint64
     elif dl_dtype == (DLDataTypeCode.kDLFloat, 16):
         return warp._src.types.float16
+    elif dl_dtype == (DLDataTypeCode.kDLBfloat, 16):
+        return warp._src.types.bfloat16
     elif dl_dtype == (DLDataTypeCode.kDLFloat, 32):
         return warp._src.types.float32
     elif dl_dtype == (DLDataTypeCode.kDLFloat, 64):
@@ -308,7 +312,9 @@ def dtype_is_compatible(dl_dtype, wp_dtype):
     if dl_dtype.bits % 8 != 0:
         raise RuntimeError("Data types with less than 8 bits are not supported")
 
-    if dl_dtype.type_code.value == DLDataTypeCode.kDLFloat:
+    if dl_dtype.type_code.value == DLDataTypeCode.kDLBool:
+        return dl_dtype.bits == 8 and wp_dtype in (warp.bool, warp.int8, warp.uint8)
+    elif dl_dtype.type_code.value == DLDataTypeCode.kDLFloat:
         if dl_dtype.bits == 16:
             return wp_dtype == warp.float16
         elif dl_dtype.bits == 32:
@@ -325,11 +331,21 @@ def dtype_is_compatible(dl_dtype, wp_dtype):
         elif dl_dtype.bits == 64:
             return wp_dtype == warp.int64 or wp_dtype == warp.uint64
     elif dl_dtype.type_code.value == DLDataTypeCode.kDLBfloat:
-        raise RuntimeError("Bfloat data type is not supported")
+        if dl_dtype.bits == 16:
+            return wp_dtype == warp.bfloat16
+        return False
     elif dl_dtype.type_code.value == DLDataTypeCode.kDLComplex:
         raise RuntimeError("Complex data types are not supported")
     else:
         raise RuntimeError(f"Unsupported DLPack dtype {(str(dl_dtype.type_code), dl_dtype.bits)}")
+
+
+def _dtype_name(dl_dtype: DLDataType) -> str:
+    """Format a DLPack dtype as a readable ``<type_code><bits>[xlanes]`` string for error messages."""
+    name = f"{dl_dtype.type_code}{dl_dtype.bits}"
+    if dl_dtype.lanes > 1:
+        name += f"x{dl_dtype.lanes}"
+    return name
 
 
 def _unpack_array(dlt: DLTensor, dtype=None):
@@ -358,7 +374,9 @@ def _unpack_array(dlt: DLTensor, dtype=None):
         # handle vector/matrix types
 
         if not dtype_is_compatible(dlt.dtype, dtype._wp_scalar_type_):
-            raise RuntimeError(f"Incompatible data types: {dlt.dtype} and {dtype}")
+            raise RuntimeError(
+                f"Incompatible data types: DLPack {_dtype_name(dlt.dtype)} and Warp {warp._src.types.type_repr(dtype)}"
+            )
 
         dtype_shape = dtype._shape_
         dtype_dims = len(dtype._shape_)
@@ -382,7 +400,9 @@ def _unpack_array(dlt: DLTensor, dtype=None):
 
     elif not dtype_is_compatible(dlt.dtype, dtype):
         # incompatible dtype requested
-        raise RuntimeError(f"Incompatible data types: {dlt.dtype} and {dtype}")
+        raise RuntimeError(
+            f"Incompatible data types: DLPack {_dtype_name(dlt.dtype)} and Warp {warp._src.types.type_repr(dtype)}"
+        )
 
     a = warp._src.types.array(
         ptr=dlt.data, dtype=dtype, shape=shape, strides=strides, copy=False, device=device, pinned=pinned
@@ -469,7 +489,7 @@ def from_dlpack(source, dtype=None, hint=None) -> warp.array | warp.Texture:
             # Note that we pass 1 for the null stream, per DLPack spec.
             cuda_stream = warp.get_cuda_device().stream.cuda_stream or 1
         else:
-            raise TypeError("Unsupported source device")
+            raise TypeError(f"Unsupported source device for DLPack: device_type={device_type}, device_id={device_id}")
 
         capsule = source.__dlpack__(stream=cuda_stream)
 

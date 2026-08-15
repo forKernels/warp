@@ -22,6 +22,7 @@ import re
 import shutil
 import sys
 import tempfile
+import textwrap
 import threading
 import types
 import weakref
@@ -34,16 +35,24 @@ from typing import (
     Any,
     Literal,
     NamedTuple,
+    NoReturn,
+    Protocol,
     TypeVar,
     get_args,
     get_origin,
+    runtime_checkable,
 )
 from typing import (
     overload as typing_overload,
 )
 
+from warp._src.build_architecture import machine_architecture
+
 if TYPE_CHECKING:
     from typing import ParamSpec
+
+    from warp._src.apic.capture import APICapture
+    from warp._src.deterministic import DeterministicMeta
 else:
     try:
         from typing import ParamSpec
@@ -58,14 +67,22 @@ import numpy as np
 import warp
 import warp._src.build
 import warp._src.codegen
+import warp._src.module_registry
 import warp.config
-from warp._src.codegen import WarpCodegenTypeError, synchronized
+from warp._src.codegen import WarpCodegenError, WarpCodegenTypeError, _codegen_lock, synchronized
+from warp._src.logger import LOG_DEBUG, LOG_WARNING, get_logger, log_debug, log_error, log_info, log_warning
 from warp._src.texture import Texture1D, Texture2D, Texture3D, texture1d_t, texture2d_t, texture3d_t
-from warp._src.types import Array, launch_bounds_t, type_repr
+from warp._src.types import LAUNCH_MAX_DIMS, Array, LaunchBounds, array_t, launch_bounds_t, type_repr
 
-_wp_module_name_ = "warp.context"
+_KERNEL_RETURN_ERROR = (
+    "Warp kernels cannot return values. Write results to output arguments, "
+    "and omit the return annotation or use `-> None`."
+)
 
 warp_home = os.path.realpath(os.path.join(os.path.dirname(__file__), ".."))
+
+# must match warp.h
+WP_CURRENT_STREAM = 0xFFFFFFFFFFFFFFFF
 
 
 class CudaMemcpyKind(enum.IntEnum):
@@ -74,6 +91,36 @@ class CudaMemcpyKind(enum.IntEnum):
     D2H = 2
     D2D = 3
     Default = 4
+
+
+class CaptureMode(enum.IntEnum):
+    """CUDA stream capture mode; mirrors ``cudaStreamCaptureMode``.
+
+    Controls how strictly CUDA rejects capture-unsafe runtime APIs while a
+    capture is active. ``RELAXED`` is typically required when composing with
+    libraries that perform lazy / capture-unsafe runtime calls (e.g. context
+    initialization) during the capture.
+
+    The default mode used by :func:`capture_begin` and :class:`~warp.ScopedCapture`
+    is :attr:`THREAD_LOCAL`, which preserves the historical Warp behavior.
+    """
+
+    GLOBAL = 0
+    """Capture-unsafe runtime APIs called from *any* thread invalidate the
+    capture. This is the strictest mode and matches
+    ``cudaStreamCaptureModeGlobal``."""
+
+    THREAD_LOCAL = 1
+    """Capture-unsafe runtime APIs called from the *capturing thread*
+    invalidate the capture, but other threads are unaffected. Matches
+    ``cudaStreamCaptureModeThreadLocal``. This is the default Warp uses."""
+
+    RELAXED = 2
+    """Capture-unsafe runtime APIs are tolerated and do not invalidate the
+    capture. Matches ``cudaStreamCaptureModeRelaxed``. Useful when composing
+    with libraries that still perform lazy / capture-unsafe CUDA runtime
+    calls (e.g. ``cudaFree(0)`` during lazy context / allocator init) during
+    the capture."""
 
 
 # represents either a built-in or user-defined function
@@ -102,6 +149,42 @@ def get_function_args(func):
 
 complex_type_hints = (Any, Callable, tuple)
 sequence_types = (list, tuple)
+
+
+class timing_result_t(ctypes.Structure):
+    """CUDA timing struct for fetching values from C++."""
+
+    _fields_ = (
+        ("context", ctypes.c_void_p),
+        ("name", ctypes.c_char_p),
+        ("flag", ctypes.c_int),
+        ("elapsed", ctypes.c_float),
+    )
+
+
+class det_scatter_buf_t(ctypes.Structure):
+    _fields_ = [
+        ("keys", ctypes.c_void_p),
+        ("vals", ctypes.c_void_p),
+        ("count", ctypes.c_void_p),
+        ("capacity", ctypes.c_int),
+    ]
+
+
+class det_counter_buf_t(ctypes.Structure):
+    _fields_ = [
+        ("keys", ctypes.c_void_p),
+        ("values", ctypes.c_void_p),
+        ("prefixes", ctypes.c_void_p),
+        ("record_slots", ctypes.c_void_p),
+        ("cursors", ctypes.c_void_p),
+        ("count", ctypes.c_void_p),
+        ("capacity", ctypes.c_int),
+        ("records_per_thread", ctypes.c_int),
+        ("target", array_t),
+        ("target_size", ctypes.c_int),
+    ]
+
 
 function_key_counts: dict[str, int] = {}
 
@@ -337,21 +420,45 @@ class Function:
                 warp._src.codegen.apply_defaults(bound_args, self.defaults)
 
             arguments = tuple(bound_args.arguments.values())
-            arg_types = tuple(warp._src.codegen.get_arg_type(x) for x in arguments)
+            arg_types = []
+            for argument in arguments:
+                arg_type = warp._src.codegen.get_arg_type(argument)
+                if type(arg_type) in warp._src.types._ARRAY_ANNOTATION_MAP:
+                    # Runtime arrays own or reference backing allocations, so cache only lightweight annotations.
+                    arg_type = type(arg_type)[arg_type.dtype, arg_type.ndim]
+                arg_types.append(arg_type)
 
-            # try and find a matching overload
-            for overload in self.user_overloads.values():
-                if len(overload.input_types) != len(arguments):
-                    continue
-
-                if not warp._src.codegen.func_match_args(overload, arg_types, {}):
-                    continue
-
+            overload = self.get_overload(tuple(arg_types), {})
+            if overload is not None:
                 template_types = list(overload.input_types.values())
                 arg_names = list(overload.input_types.keys())
 
-                # attempt to unify argument types with function template types
-                warp._src.types.infer_argument_types(arguments, template_types, arg_names)
+                if len(arguments) != len(template_types):
+                    raise RuntimeError(
+                        f"Invalid number of arguments for function '{self.key}', "
+                        f"expected {len(template_types)}, got {len(arguments)}"
+                    )
+
+                inference_arguments = []
+                inference_template_types = []
+                inference_arg_names = []
+                for argument, template_type, arg_name in zip(arguments, template_types, arg_names, strict=True):
+                    # Function objects do not have an ordinary Warp value type. Overload
+                    # selection already validated Function-annotated slots, so exclude them
+                    # from value argument inference at Python scope.
+                    if warp._src.types.is_warp_function_annotation(template_type) and isinstance(argument, Function):
+                        continue
+
+                    inference_arguments.append(argument)
+                    inference_template_types.append(template_type)
+                    inference_arg_names.append(arg_name)
+
+                # Attempt to unify ordinary argument types with function template types.
+                warp._src.types.infer_argument_types(
+                    inference_arguments,
+                    inference_template_types,
+                    inference_arg_names,
+                )
                 return overload.func(*arguments)
 
             # We got here without ever calling an overload.func
@@ -395,6 +502,14 @@ class Function:
 
         return "_".join([name, *types])
 
+    @staticmethod
+    def _get_signature_ignoring_references(f: Function) -> str:
+        return warp._src.types.get_signature(
+            [warp._src.types.strip_reference(t) for t in f.input_types.values()],
+            func_name=f.key,
+            arg_names=list(f.input_types.keys()),
+        )
+
     def add_overload(self, f: Function) -> None:
         if self.is_builtin():
             # todo: note that it is an error to add two functions
@@ -412,6 +527,22 @@ class Function:
             sig = warp._src.types.get_signature(
                 list(f.input_types.values()), func_name=f.key, arg_names=list(f.input_types.keys())
             )
+            sig_without_refs = self._get_signature_ignoring_references(f)
+            existing_overloads = itertools.chain(self.user_overloads.values(), self.user_templates.values())
+            for overload in existing_overloads:
+                existing_sig = warp._src.types.get_signature(
+                    list(overload.input_types.values()),
+                    func_name=overload.key,
+                    arg_names=list(overload.input_types.keys()),
+                )
+                if existing_sig == sig:
+                    continue
+
+                if self._get_signature_ignoring_references(overload) == sig_without_refs:
+                    raise RuntimeError(
+                        f"Cannot overload Warp function '{self.key}' with signatures that differ only by "
+                        "`wp.ref[T]`; use distinct value types or a different function name."
+                    )
 
             # check if generic
             if warp._src.types.is_generic_signature(sig):
@@ -443,6 +574,13 @@ class Function:
             args_matched = True
 
             for i in range(len(arg_types)):
+                # Function annotations stay type-erased here because
+                # specialization handles the concrete function target.
+                if warp._src.types.is_warp_function_annotation(template_types[i]) and isinstance(
+                    arg_types[i], Function
+                ):
+                    continue
+
                 if not warp._src.types.type_matches_template(arg_types[i], template_types[i]):
                     args_matched = False
                     break
@@ -451,11 +589,24 @@ class Function:
                 # instantiate this function with the specified argument types
 
                 arg_names = f.input_types.keys()
-                overload_annotations = dict(zip(arg_names, arg_types, strict=False))
+                overload_annotations = {}
+                for name, arg_type, template_type in zip(arg_names, arg_types, template_types, strict=False):
+                    if warp._src.types.is_warp_function_annotation(template_type) and isinstance(arg_type, Function):
+                        overload_annotations[name] = template_type
+                    else:
+                        overload_annotations[name] = arg_type
+
                 # add defaults
                 for k, d in f.defaults.items():
                     if k not in overload_annotations:
-                        overload_annotations[k] = warp._src.codegen.strip_reference(warp._src.codegen.get_arg_type(d))
+                        template_type = f.input_types[k]
+                        default_type = warp._src.types.strip_reference(warp._src.codegen.get_arg_type(d))
+                        if warp._src.types.is_warp_function_annotation(template_type) and isinstance(
+                            default_type, Function
+                        ):
+                            overload_annotations[k] = template_type
+                        else:
+                            overload_annotations[k] = default_type
 
                 ovl = shallowcopy(f)
                 ovl.adj = warp._src.codegen.Adjoint(f.func, overload_annotations, source=f.adj.source)
@@ -463,7 +614,9 @@ class Function:
                 ovl.value_func = None
                 ovl.generic_parent = f
 
-                sig = warp._src.types.get_signature(arg_types, func_name=self.key)
+                sig = warp._src.types.get_signature(
+                    list(overload_annotations.values()), func_name=self.key, arg_names=list(overload_annotations.keys())
+                )
                 self.user_overloads[sig] = ovl
 
                 return ovl
@@ -516,8 +669,8 @@ class Function:
         bound_args = tuple(bound_args.arguments.values())
         return call_builtin_from_desc(desc, bound_args)
 
-    def build(self, builder: ModuleBuilder | None):
-        self.adj.build(builder)
+    def build(self, builder: ModuleBuilder | None, default_builder_options=None):
+        self.adj.build(builder, default_builder_options)
 
         # complete the function return type after we have analyzed it (inferred from return statement in ast)
         if not self.value_func:
@@ -567,11 +720,16 @@ def extract_return_value(value_type: type, value_ctype: type, ret: Any) -> Any:
         # Legacy path before addressing GH-905.
         if value_type is warp._src.types.float16:
             return warp._src.types.half_bits_to_float(ret.value)
+        if value_type is warp._src.types.bfloat16:
+            return warp._src.types.bfloat16_bits_to_float(ret.value)
 
         return ret.value
 
     if value_type is warp._src.types.float16:
         return value_type(warp._src.types.half_bits_to_float(ret.value))
+
+    if value_type is warp._src.types.bfloat16:
+        return value_type(warp._src.types.bfloat16_bits_to_float(ret.value))
 
     if value_type in warp._src.types.native_scalar_types:
         # Return Python native values for backward compatibility.
@@ -587,10 +745,10 @@ class BuiltinParamKind(enum.Enum):
     This decides how it's being packed into its corresponding C type.
     """
 
-    BUILTIN_GENERIC = 1  # Type created with `wp.types.vector()`, `wp.types.matrix()`, ...
-    BUILTIN_PREDEFINED = 2  # Predefined type like `vec3`, `mat22`, ...
-    SCALAR = 3  # Float or integer value.
-    SCALAR_FLOAT_16 = 4  # 16-bit float value.
+    BUILTIN = 1  # Any built-in Warp type (predefined like `vec3` or created via `vector()`, etc.)
+    SCALAR = 2  # Float or integer value.
+    SCALAR_FLOAT_16 = 3  # 16-bit float value.
+    SCALAR_BFLOAT_16 = 4  # 16-bit brain float value.
 
 
 class BuiltinCallDesc(NamedTuple):
@@ -642,10 +800,7 @@ def get_builtin_call_desc(
             if not warp._src.types.types_equal(param_type, arg_type):
                 return None
 
-            if issubclass(param_type, arg_type):
-                param_kind = BuiltinParamKind.BUILTIN_PREDEFINED
-            else:
-                param_kind = BuiltinParamKind.BUILTIN_GENERIC
+            param_kind = BuiltinParamKind.BUILTIN
         elif issubclass(param_type, Sequence):
             raise TypeError(
                 "Built-in functions cannot be called with non-Warp array types, "
@@ -667,6 +822,8 @@ def get_builtin_call_desc(
 
             if arg_type == warp._src.types.float16:
                 param_kind = BuiltinParamKind.SCALAR_FLOAT_16
+            elif arg_type == warp._src.types.bfloat16:
+                param_kind = BuiltinParamKind.SCALAR_BFLOAT_16
             else:
                 param_kind = BuiltinParamKind.SCALAR
 
@@ -695,22 +852,17 @@ def call_builtin_from_desc(
     # Try gathering the parameters that the function expects and pack them
     # into their corresponding C types.
     c_params = []
-    for i, (arg_type, param_kind) in enumerate(zip(builtin_desc.arg_types, builtin_desc.param_kinds, strict=False)):
+    for i, (arg_type, param_kind) in enumerate(zip(builtin_desc.arg_types, builtin_desc.param_kinds, strict=True)):
         param = params[i]
 
-        if param_kind == BuiltinParamKind.BUILTIN_GENERIC:
-            # Cast the value to its argument type to make sure that it
-            # can be assigned to the field of the `Param` struct.
-            # This could error otherwise when, for example, the field type
-            # is set to `vec3i` while the value is of type `vector(length=3, dtype=int)`,
-            # even though both types are semantically identical.
-            c_params.append(ctypes.byref(arg_type(param)))
-        elif param_kind == BuiltinParamKind.BUILTIN_PREDEFINED:
+        if param_kind == BuiltinParamKind.BUILTIN:
             c_params.append(ctypes.byref(param))
         elif param_kind == BuiltinParamKind.SCALAR:
             c_params.append(arg_type._type_(param))
         elif param_kind == BuiltinParamKind.SCALAR_FLOAT_16:
             c_params.append(arg_type._type_(warp._src.types.float_to_half_bits(param)))
+        elif param_kind == BuiltinParamKind.SCALAR_BFLOAT_16:
+            c_params.append(arg_type._type_(warp._src.types.float_to_bfloat16_bits(param)))
         else:
             raise AssertionError(f"Unexpected parameter kind value `{param_kind}`")
 
@@ -734,20 +886,188 @@ def call_builtin_from_desc(
         return None
 
     value_ctype = tuple(warp._src.types.type_ctype(x) for x in value_type)
-    return_value = tuple(extract_return_value(x, y, z) for x, y, z in zip(value_type, value_ctype, ret, strict=False))
+    return_value = tuple(extract_return_value(x, y, z) for x, y, z in zip(value_type, value_ctype, ret, strict=True))
     if len(return_value) == 1:
         return_value = return_value[0]
 
     return return_value
 
 
+_SMEM_MITIGATION_MSG = (
+    "Warp reserves shared memory for every tile expression in the kernel, including tiles that are no longer "
+    "live. Reduce the number of tile expressions, shrink the tiles, or lower block_dim. See "
+    "https://nvidia.github.io/warp/stable/user_guide/programming_model/tiles.html#tile-shared-memory-budget"
+)
+
+
+def _smem_shortfall_clause(block_dim: int, requested: int, static: int, device_max: int) -> str | None:
+    """Describe the gap between a dynamic shared memory request and the budget a kernel can reach.
+
+    The returned clause is meant to follow a lead-in naming the request, as in
+    ``f"requests {requested} bytes, {clause}"``. ``device_max`` is the device's opt-in maximum and
+    ``static`` is the loaded kernel's static shared memory, or ``-1`` when the driver query failed.
+
+    Returns ``None`` when the static size is unknown or the request actually fits, so callers keep
+    their generic message instead of blaming shared memory for an unrelated driver failure.
+    """
+    if static < 0:
+        return None
+
+    available = device_max - static
+    if requested <= available:
+        return None
+
+    return (
+        f"but only {available} bytes are available at block_dim={block_dim} (device limit {device_max} "
+        f"bytes, minus {static} bytes of static shared memory this kernel reserves)"
+    )
+
+
 class KernelHooks:
-    def __init__(self, forward, backward, forward_smem_bytes=0, backward_smem_bytes=0):
+    def __init__(
+        self,
+        forward,
+        backward,
+        forward_smem_bytes=0,
+        backward_smem_bytes=0,
+        cluster_dim=1,
+        det_launch_meta: DeterministicMeta | None = None,
+        forward_smem_shortfall: str | None = None,
+        backward_smem_shortfall: str | None = None,
+    ):
         self.forward = forward
         self.backward = backward
 
         self.forward_smem_bytes = forward_smem_bytes
         self.backward_smem_bytes = backward_smem_bytes
+
+        # Shortfall clause for a direction whose dynamic shared memory could not be configured,
+        # or None when it configured cleanly. Formatted once here because every input is fixed
+        # for the life of this ModuleExec, so the launch failure path re-derives nothing.
+        self.forward_smem_shortfall = forward_smem_shortfall
+        self.backward_smem_shortfall = backward_smem_shortfall
+
+        # Effective CUDA Thread Block Cluster size baked into the loaded
+        # CUfunction(s): the requested cluster_dim when the compile target carries
+        # the attribute, otherwise 1. Resolved once here so the launch hot path
+        # reads a single attribute instead of recomputing it per call.
+        self.cluster_dim = cluster_dim
+
+        # Launch metadata for this module variant; kernel.adj.det_meta is
+        # codegen scratch and may describe a different variant.
+        self.det_launch_meta = det_launch_meta
+
+
+# Hardware upper bound for the non-portable cluster range (9-16), valid on
+# Hopper and Blackwell. The usable maximum for a given kernel and device is
+# queried at runtime via get_cuda_max_cluster_dim().
+_MAX_CLUSTER_SIZE = 16
+
+
+def _normalize_cluster_dim(value) -> int:
+    """Validate and canonicalize a ``cluster_dim`` decorator value.
+
+    Warp launches CUDA kernels with a 1D hardware grid, so ``cluster_dim`` is a
+    scalar CTA count. Codegen maps ``N`` to CUDA ``__cluster_dims__(N, 1, 1)``.
+
+    Returns the canonical positive ``int`` value.
+
+    Raises ``ValueError`` (or ``TypeError`` for non-numeric input) on any
+    invalid value.
+    """
+    if isinstance(value, bool):
+        # bool is a subclass of int; reject early to avoid surprising values.
+        raise TypeError(f"cluster_dim must be an int CTA count, got bool {value!r}")
+    if not isinstance(value, int):
+        raise TypeError(
+            "cluster_dim must be an int CTA count; Warp uses a 1D hardware launch grid and does not "
+            f"support multidimensional CUDA cluster shapes, got {type(value).__name__}: {value!r}"
+        )
+    if value < 1:
+        raise ValueError(f"cluster_dim must be >= 1, got {value!r}")
+    if value > _MAX_CLUSTER_SIZE:
+        raise ValueError(f"cluster_dim must be <= {_MAX_CLUSTER_SIZE} (Hopper non-portable cap), got {value!r}")
+
+    return value
+
+
+def _get_kernel_cluster_dim(kernel) -> int:
+    """Return the normalized cluster_dim from merged module/kernel options.
+
+    Hot path: most kernels never set cluster_dim, so probe both dicts directly
+    instead of building a merged dict. Kernel-level values are pre-normalized at
+    decoration time (see ``_normalize_cluster_dim`` in the decorator) and can be
+    trusted as-is. Module-level overrides bypass the decorator (e.g.
+    ``set_module_options``), so they are validated here on first launch.
+    """
+    cd = kernel.options.get("cluster_dim")
+    if cd is not None:
+        return cd
+    cd = kernel.module.options.get("cluster_dim", 1)
+    return cd if cd == 1 else _normalize_cluster_dim(cd)
+
+
+def _cluster_dim_target_status(device_arch: int | None, compile_arch: int | None) -> str:
+    """Classify how a ``cluster_dim > 1`` request maps to a compile target.
+
+    Thread block clusters require a compile target of sm90+. Below that, the
+    ``WP_CLUSTER_DIMS`` macro (guarded by ``__CUDA_ARCH__ >= 900`` in codegen)
+    expands to nothing, so the requested ``__cluster_dims__`` attribute silently
+    vanishes from the generated kernel.
+
+    Args:
+        device_arch: Compute capability of the backing device, or ``None`` for
+            an ahead-of-time compile with no backing device.
+        compile_arch: Compute capability the module is (being) compiled for.
+
+    Returns:
+        ``"active"`` -- the compile target supports clusters (>= sm90); the
+        cluster attribute is present and should be configured on the CUfunction.
+
+        ``"ignored"`` -- a genuine sub-cluster *device* (arch < 90) compiling its
+        own code. Clustering is silently dropped so portable code that sets
+        ``cluster_dim`` still runs unclustered on older hardware.
+
+        ``"dropped"`` -- the target is below sm90 but this is not a genuine
+        sub-cluster device: either a cluster-capable device compiled for a lower
+        target (e.g. ``warp.config.ptx_target_arch < 90``) or an AOT compile with
+        no backing device. The requested cluster attribute would silently vanish,
+        so callers should raise instead of reasoning about clustering that is not
+        present in the binary.
+    """
+    if compile_arch is not None and compile_arch >= 90:
+        return "active"
+    if device_arch is not None and device_arch < 90:
+        return "ignored"
+    return "dropped"
+
+
+def _validate_cluster_launch(cluster_dim: int, dim: int, block_dim: int, max_blocks: int) -> None:
+    """Reject clustered launches whose grid is not a clean multiple of ``cluster_dim``.
+
+    Warp kernels run their body only while ``_idx < dim``, so a launch grid padded
+    beyond ``ceil(dim / block_dim)`` would launch CTAs that join their cluster but
+    skip the body, leaving cluster collectives (distributed shared memory, cluster
+    barriers) waiting on peers that never participate. Rather than pad, require the
+    block count to be cluster-aligned and fail with a clear error otherwise.
+    """
+    if cluster_dim <= 1:
+        return
+
+    if 0 < max_blocks < cluster_dim:
+        raise ValueError(
+            f"Clustered kernel launches require max_blocks to be 0 or at least cluster_dim; "
+            f"got max_blocks={max_blocks}, cluster_dim={cluster_dim}"
+        )
+
+    num_blocks = (dim + block_dim - 1) // block_dim
+    if num_blocks % cluster_dim != 0:
+        raise ValueError(
+            f"Clustered kernel launch requires the block count ceil(dim / block_dim) to be a "
+            f"multiple of cluster_dim; got {num_blocks} blocks (dim={dim}, block_dim={block_dim}) "
+            f"for cluster_dim={cluster_dim}. Pad the launch dimension up to a whole number of "
+            f"clusters and guard out-of-range threads in the kernel (e.g. `if tid >= n: return`)."
+        )
 
 
 # caches source and compiled entry points for a kernel (will be populated after module loads)
@@ -761,7 +1081,7 @@ class Kernel:
         self.func = func
 
         if module is None:
-            self.module = get_module(func.__module__)
+            self.module = _get_module(func.__module__, func.__qualname__)
         else:
             self.module = module
 
@@ -776,6 +1096,9 @@ class Kernel:
             code_transformers = []
 
         self.adj = warp._src.codegen.Adjoint(func, transformers=code_transformers, source=source)
+        self.return_annotation = self.adj.arg_types.pop("return", None)
+        if self.return_annotation is types.NoneType:
+            self.return_annotation = None
 
         # check if generic
         self.is_generic = False
@@ -796,11 +1119,12 @@ class Kernel:
         # argument indices by name
         self.arg_indices = {a.label: i for i, a in enumerate(self.adj.args)}
 
-        # hash will be computed when the module is built
-        self.hash = None
+        # hash and mangled name will be computed when the module is built
+        self._hash: bytes | None = None
+        self._mangled_name: str | None = None
 
-        # flag indicating if this kernel belongs to a unique module (set by @wp.kernel decorator)
-        self.is_unique_module = False
+        # effective grid_stride, resolved with the hash when the module is built and read at launch
+        self.grid_stride: bool | None = None
 
         # cache for invoke() struct types (avoids dynamic type() calls)
         self._invoke_cache = {}
@@ -830,8 +1154,7 @@ class Kernel:
             return ovl
 
         # Log that we're creating a new overload (will trigger module hash change and recompilation)
-        if warp.config.verbose:
-            print(f"[Kernel.add_overload] Creating new overload for {self.key}: {sig}")
+        log_debug(f"[Kernel.add_overload] Creating new overload for {self.key}: {sig}")
 
         arg_names = list(self.adj.arg_types.keys())
         template_types = list(self.adj.arg_types.values())
@@ -848,7 +1171,7 @@ class Kernel:
                         f"Kernel {self.key} argument '{arg_names[i]}' type mismatch: expected {type_repr(template_types[i])}, got {type_repr(arg_types[i])}"
                     )
 
-        overload_annotations = dict(zip(arg_names, arg_types, strict=False))
+        overload_annotations = dict(zip(arg_names, arg_types, strict=True))
 
         # instantiate this kernel with the given argument types
         ovl = shallowcopy(self)
@@ -868,9 +1191,22 @@ class Kernel:
         sig = warp._src.types.get_signature(arg_types, func_name=self.key)
         return self.overloads.get(sig)
 
+    @property
+    def hash(self) -> bytes | None:
+        return self._hash
+
+    @hash.setter
+    def hash(self, value: bytes | None) -> None:
+        self._hash = value
+        # The mangled name includes the hash, so invalidate the derived cache.
+        self._mangled_name = None
+
     def get_mangled_name(self) -> str:
+        if self._mangled_name is not None:
+            return self._mangled_name
+
         if self.module.options["strip_hash"]:
-            return self.key
+            name = self.key
         else:
             if self.hash is None:
                 raise RuntimeError(f"Missing hash for kernel {self.key} in module {self.module.name}")
@@ -878,7 +1214,10 @@ class Kernel:
             # TODO: allow customizing the number of hash characters used
             hash_suffix = self.hash.hex()[:8]
 
-            return f"{self.key}_{hash_suffix}"
+            name = f"{self.key}_{hash_suffix}"
+
+        self._mangled_name = name
+        return name
 
     def __call__(self, *args, **kwargs):
         # we implement this function only to ensure Kernel is a callable object
@@ -925,16 +1264,20 @@ def func(
         :func:`warp.kernel` for defining kernels that can be launched on devices.
     """
 
+    frame = inspect.currentframe()
+    if frame is None or frame.f_back is None:
+        scope_locals = {}
+    else:
+        scope_locals = frame.f_back.f_locals
+
     def wrapper(f, *args, **kwargs):
         if name is None:
             key = warp._src.codegen.make_full_qualified_name(f)
         else:
             key = name
 
-        scope_locals = inspect.currentframe().f_back.f_back.f_locals
-
         if module is None:
-            m = get_module(f.__module__)
+            m = _get_module(f.__module__, f.__qualname__)
         elif module == "unique":
             m = Module(f.__name__, None)
         elif isinstance(module, str):
@@ -966,8 +1309,97 @@ def func(
 
 
 def func_native(snippet: str, adj_snippet: str | None = None, replay_snippet: str | None = None):
-    """
-    Decorator to register native code snippet, @func_native
+    """Register a Warp function implemented by a native C++/CUDA snippet.
+
+    ``@wp.func_native`` is an escape hatch for operations that are easier to
+    express in native code than in Warp's kernel language, such as CUDA
+    intrinsics, shared-memory synchronization patterns, or small C++ helper
+    expressions. The decorated Python function is a typed stub: its argument
+    names become the variable names available inside the snippet, and its body
+    should be ``...``.
+
+    Args:
+        snippet: Native C++/CUDA code inserted into the generated forward
+            function body.
+        adj_snippet: Optional native code inserted into the generated adjoint
+            function body. Use ``adj_``-prefixed argument names, and ``adj_ret``
+            for the adjoint of a return value.
+        replay_snippet: Optional native code used when Warp replays the forward
+            function while executing the generated backward pass. Use this when
+            replaying ``snippet`` would repeat an unsafe side effect, such as
+            incrementing an atomic counter.
+
+    Returns:
+        A decorator that registers the typed stub as a Warp function.
+
+    Note:
+        Compute thread indices in the calling kernel or function and pass them
+        explicitly; snippets cannot call :func:`wp.tid() <warp.tid>`.
+        Pure C++ snippets can be used by CPU kernels, while CUDA-specific
+        constructs require CUDA kernels. If the snippet returns a value, the
+        Python stub must declare the return type. Struct return values are not
+        supported.
+
+    Example:
+        Insert a native element-wise operation:
+
+        .. code-block:: python
+
+            snippet = "out[tid] = x[tid] + 1.0f;"
+
+
+            @wp.func_native(snippet)
+            def increment(
+                x: wp.array[wp.float32],
+                out: wp.array[wp.float32],
+                tid: int,
+            ): ...
+
+
+            @wp.kernel
+            def kernel(x: wp.array[wp.float32], out: wp.array[wp.float32]):
+                tid = wp.tid()
+                increment(x, out, tid)
+
+        Use CUDA shared memory:
+
+        This pattern assumes the kernel is launched with ``block_dim=128``.
+
+        .. code-block:: python
+
+            snippet = '''
+                int local_tid = threadIdx.x;
+                __shared__ int values[128];
+                values[local_tid] = arr[tid];
+                __syncthreads();
+                out[tid] = values[127 - local_tid];
+                '''
+
+
+            @wp.func_native(snippet)
+            def reverse_block(arr: wp.array[int], out: wp.array[int], tid: int): ...
+
+        Provide an adjoint snippet for differentiability:
+
+        .. code-block:: python
+
+            snippet = "out[tid] = 2.0f * x[tid] + y[tid];"
+            adj_snippet = '''
+                adj_x[tid] += 2.0f * adj_out[tid];
+                adj_y[tid] += adj_out[tid];
+                '''
+
+
+            @wp.func_native(snippet=snippet, adj_snippet=adj_snippet)
+            def axpy(
+                x: wp.array[wp.float32],
+                y: wp.array[wp.float32],
+                out: wp.array[wp.float32],
+                tid: int,
+            ): ...
+
+    See Also:
+        :ref:`Native Snippets in Warp Kernels <native_functions>`
     """
 
     frame = inspect.currentframe()
@@ -979,7 +1411,7 @@ def func_native(snippet: str, adj_snippet: str | None = None, replay_snippet: st
     def snippet_func(f: Callable) -> Callable:
         name = warp._src.codegen.make_full_qualified_name(f)
 
-        m = get_module(f.__module__)
+        m = _get_module(f.__module__, f.__qualname__)
         Function(
             func=f,
             key=name,
@@ -1038,8 +1470,8 @@ def func_grad(forward_fn):
             if not hasattr(f.adj, "return_var"):
                 # we have to temporarily build this function to figure out its return type(s);
                 # note that we do not have a ModuleBuilder instance here at this wrapping stage, hence we
-                # have to create a dummy builder
-                builder = ModuleBuilder(Module("dummy", None), f.module.options)
+                # have to create a dummy builder; inject output_arch since tile built-in dispatch reads it
+                builder = ModuleBuilder(Module("dummy", None), f.module.options | {"output_arch": None})
                 f.adj.build(builder)
             expected_args = list(f.input_types.items())
             if f.adj.return_var is not None:
@@ -1047,7 +1479,7 @@ def func_grad(forward_fn):
             if len(grad_args) != len(expected_args):
                 return False
             if any(
-                not types_equal(a.type, exp_type) for a, (_, exp_type) in zip(grad_args, expected_args, strict=False)
+                not types_equal(a.type, exp_type) for a, (_, exp_type) in zip(grad_args, expected_args, strict=True)
             ):
                 return False
             return True
@@ -1083,7 +1515,7 @@ def func_grad(forward_fn):
             )
         else:
             # resolve return variables
-            forward_fn.adj.build(None, forward_fn.module.options)
+            forward_fn.build(None, forward_fn.module.options)
 
             expected_args = list(forward_fn.input_types.items())
             if forward_fn.adj.return_var is not None:
@@ -1238,8 +1670,10 @@ def kernel(
     *,
     enable_backward: bool | None = None,
     launch_bounds: tuple[int, ...] | int | None = None,
+    cluster_dim: int | None = None,
     module: Module | Literal["unique"] | str | None = None,
     module_options: dict[str, Any] | None = None,
+    grid_stride: bool | None = None,
 ):
     """
     Decorator to register a Warp kernel from a Python function.
@@ -1277,7 +1711,7 @@ def kernel(
 
 
         @wp.kernel(module_options={"fast_math": True}, module="unique")
-        def my_kernel_fast(a: wp.array(dtype=float), b: wp.array(dtype=float)):
+        def my_kernel_fast(a: wp.array[float], b: wp.array[float]):
             # fast_math is a module-level option, so module="unique" is required
             tid = wp.tid()
             b[tid] = a[tid] + 1.0
@@ -1293,18 +1727,32 @@ def kernel(
             kernels. Note: The ``block_dim`` parameter in
             :func:`warp.launch` must not exceed the
             ``maxThreadsPerBlock`` value specified here.
+        cluster_dim: CUDA Thread Block Cluster size as a 1D CTA count.
+            Warp emits CUDA ``__cluster_dims__(cluster_dim, 1, 1)`` because
+            kernels use a 1D hardware launch grid. Must be a positive int <= 16
+            (Hopper non-portable cap). Default ``1`` means no clustering. Only
+            effective on devices with compute capability >= 9.0; silently
+            ignored on older archs and on CPU. See
+            :func:`warp.get_cuda_max_cluster_dim`.
         module: The :class:`warp._src.context.Module` to which the
             kernel belongs. Alternatively, if a string ``"unique"`` is
             provided, the kernel is assigned to a new module named
             after the kernel name and hash. If ``None``, the module is
             inferred from the function's module.
         module_options: A dict of module-level compilation options
-            (e.g. ``fast_math``, ``mode``, ``max_unroll``) that are
+            (e.g. ``fast_math``, ``mode``, ``max_unroll``,
+            ``deterministic``, ``deterministic_max_records``) that are
             applied to the kernel's module. Requires
             ``module="unique"``; raises ``ValueError`` otherwise.
             For shared modules, use :func:`warp.set_module_options`
             instead. See :func:`warp.set_module_options` for the full
             list of supported options.
+        grid_stride: Whether to emit a grid-stride loop. ``False`` opts
+            into a lean launch (no grid-stride loop) with lower per-thread
+            overhead and register pressure, but the block count cannot be
+            capped: launching it with ``max_blocks > 0`` raises. ``None``
+            defers to the ``"default_grid_stride"`` module option, then
+            :data:`warp.config.default_grid_stride`.
 
     Returns:
         The registered kernel.
@@ -1319,13 +1767,20 @@ def kernel(
         if launch_bounds is not None:
             kernel_options["launch_bounds"] = launch_bounds
 
+        if grid_stride is not None:
+            kernel_options["grid_stride"] = bool(grid_stride)
+
+        if cluster_dim is not None:
+            kernel_options["cluster_dim"] = _normalize_cluster_dim(cluster_dim)
+
         # Resolve the module for this kernel
         if module is None:
             # Default: infer module from the function's Python module
-            m = get_module(f.__module__)
+            m = _get_module(f.__module__, f.__qualname__)
         elif module == "unique":
             # Create a new temporary module that will be renamed based on hash.
             m = Module(f.__name__, None)
+            m.defer_reference_scan = True
         elif isinstance(module, str):
             # Look up module by name
             m = get_module(module)
@@ -1368,9 +1823,6 @@ def kernel(
         # the hash, then check if a matching module already exists. If reuse occurs,
         # the temporary objects are discarded and the existing kernel is returned.
         if module == "unique":
-            # Mark this kernel as belonging to a unique module
-            k.is_unique_module = True
-
             # Compute the module hash and create a unique name.
             # Use get_module_hash() to ensure deferred static expressions are
             # resolved before hashing, and to cache the hasher (reused below
@@ -1381,14 +1833,11 @@ def kernel(
             # ModuleHasher (adjoint + referenced functions/types/constants).
             module_hash = m.get_module_hash()
 
-            # Generic kernels may not have any overloads at declaration time.
-            # In that case, ModuleHasher has no overload hash to include, so
-            # different closure-captured function bindings (e.g. different
-            # writer_func values) can collide to the same unique module name.
-            #
-            # Add a template-level hash salt from the generic kernel adjoint to
-            # disambiguate those cases. If the same closure/function binding is
-            # reused, this salt is stable and cache/module reuse still works.
+            # A generic kernel may have no overloads at declaration time, so ModuleHasher folds no
+            # kernel content into module_hash; two such kernels differing only in a closure-captured
+            # value (a writer_func, a per-kernel option) would then collide to the same unique-module
+            # name. Salt the name with the kernel's identity to disambiguate; reusing the same values
+            # keeps the salt stable so cache/module reuse still works.
             if k.is_generic and len(k.overloads) == 0:
                 block_dim = m.options["block_dim"]
                 # The hasher was already cached by get_module_hash() above.
@@ -1396,8 +1845,7 @@ def kernel(
 
                 ch = hashlib.sha256()
                 ch.update(module_hash)
-                ch.update(bytes(k.key, "utf-8"))
-                ch.update(hasher.hash_adjoint(k.adj))
+                hasher._hash_kernel_identity(ch, k)
                 module_hash = ch.digest()
 
             # module_hash may have been salted above for generic kernels with
@@ -1408,8 +1856,12 @@ def kernel(
             # This can happen when the same kernel is compiled for multiple devices
             existing_module = user_modules.get(k.module.name)
             if existing_module is not None:
-                if warp.config.verbose:
-                    print(f"[wp.kernel] Reusing existing unique module: {k.module.name}")
+                log_debug(f"[wp.kernel] Reusing existing unique module: {k.module.name}")
+
+                # This temporary module is discarded below. It may already have
+                # registered dependency edges during registration/hash resolution,
+                # so unlink it before returning the canonical kernel.
+                k.module._detach_references()
 
                 # The kernel must already exist in the module (same hash means same content)
                 existing_kernel_same_key = existing_module.kernels.get(k.key)
@@ -1425,7 +1877,7 @@ def kernel(
                 # user_modules and will not be compiled. Returning the existing kernel ensures
                 # its .module points to the registered, compiled module, and its .hash stays
                 # in sync with ModuleHasher updates (e.g., resolving static expressions).
-                if warp.config.verbose:
+                if warp.config.verbose or warp.config.log_level <= warp.LOG_DEBUG:
                     # Show number of overloads if this is a generic kernel
                     overload_info = ""
                     if existing_kernel_same_key.is_generic:
@@ -1433,20 +1885,16 @@ def kernel(
                         overload_info = (
                             f" (generic kernel with {num_overloads} overload{'s' if num_overloads != 1 else ''})"
                         )
-                    print(f"[wp.kernel]   Reusing existing kernel object for {k.key}{overload_info}")
+                    log_debug(f"[wp.kernel]   Reusing existing kernel object for {k.key}{overload_info}")
                 k = existing_kernel_same_key
-
-                # Reset skip_build flag for all kernels when reusing a module.
-                # A previous failed compilation may have set skip_build=True, which
-                # would prevent building for a different device.
-                for existing_kernel in existing_module._get_live_kernels():
-                    existing_kernel.adj.skip_build = False
             else:
-                # This is the first time we've seen this kernel
+                # This is the first time we've seen this kernel; the module is kept,
+                # so run the dependency scan that registration deferred.
+                m.defer_reference_scan = False
+                m._find_references(k.adj)
                 # Register the new unique module in the global registry
                 user_modules[k.module.name] = k.module
-                if warp.config.verbose:
-                    print(f"[wp.kernel] Created new unique module: {k.module.name}")
+                log_debug(f"[wp.kernel] Created new unique module: {k.module.name}")
 
         k = functools.update_wrapper(k, f)
         return k
@@ -1472,7 +1920,7 @@ def struct(
 
     def wrapper(c, *args, **kwargs):
         if module is None:
-            m = get_module(c.__module__)
+            m = _get_module(c.__module__, c.__qualname__)
         elif module == "unique":
             m = Module(c.__name__, None)
         elif isinstance(module, str):
@@ -1540,7 +1988,7 @@ def overload(kernel: Kernel | Callable, arg_types: dict[str, Any] | list[Any] | 
 
         # ensure the function is defined without a body, only ellipsis (...), pass, or a string expression
         # TODO: show we allow defining a new body for kernel overloads?
-        source = inspect.getsource(fn)
+        source = textwrap.dedent(inspect.getsource(fn))
         tree = ast.parse(source)
         assert isinstance(tree, ast.Module)
         assert isinstance(tree.body[0], ast.FunctionDef)
@@ -1567,7 +2015,13 @@ def overload(kernel: Kernel | Callable, arg_types: dict[str, Any] | list[Any] | 
         # get type annotation list
         arg_list = []
         for arg_name, arg_type in argspec.annotations.items():
-            if arg_name != "return":
+            if arg_name == "return":
+                if arg_type is not None and arg_type is not types.NoneType:
+                    raise TypeError(
+                        "Return annotations are not allowed on @wp.overload stubs; "
+                        "omit the return annotation or use `-> None`."
+                    )
+            else:
                 arg_list.append(arg_type)
 
         # add new overload, but we must return the original kernel from @wp.overload decorator!
@@ -1758,7 +2212,7 @@ def add_builtin(
                 typelists.append(l)
 
             for arg_types in itertools.product(*typelists):
-                concrete_arg_types = dict(zip(input_types.keys(), arg_types, strict=False))
+                concrete_arg_types = dict(zip(input_types.keys(), arg_types, strict=True))
 
                 # Some of these argument lists won't work, eg if the function is mul(), we won't be
                 # able to do a matrix vector multiplication for a mat22 and a vec3. The `constraint`
@@ -1879,19 +2333,36 @@ def get_module(name: str) -> Module:
     See Also:
         :func:`load_module`, :func:`force_load`
     """
+    return _get_module(name)
+
+
+def _get_module(name: str, qualname: str | None = None) -> Module:
+    """Return or create the Warp module a construct should be registered into.
+
+    ``name`` is the construct's source Python module (``__module__``); top-down
+    declarations (see ``warp._src.module_registry``) may redirect it to a different
+    Warp module. ``qualname`` is the construct's ``__qualname__``, used to honor
+    handpicked ``register_module_constructs`` declarations.
+    """
     # some modules might be manually imported using `importlib` without being
     # registered into `sys.modules`
     parent = sys.modules.get(name, None)
     parent_loader = None if parent is None else parent.__loader__
 
-    # If there is a variable `_wp_module_name_` defined, use it as the module name.
-    name = getattr(parent, "_wp_module_name_", name)
+    # Resolve the target Warp module name from top-down declarations (see
+    # `warp._src.module_registry`), defaulting to the source module name.
+    name = warp._src.module_registry.resolve_module_name(name, qualname)
 
     if name in user_modules:
-        # check if the Warp module was created using a different loader object
-        # if so, we assume the file has changed and we recreate the module to
-        # clear out old kernels / functions
-        if user_modules[name].loader is not parent_loader:
+        # Check if the Warp module was created using a different loader object; if so,
+        # we assume the file has changed and we recreate the module to clear out old
+        # kernels / functions. This only applies to construct registration (the
+        # decorator path passes ``qualname``)—a bare ``get_module()`` lookup
+        # (``qualname is None``) must never clear state. In particular, looking up a
+        # source-populated Warp module by its public name (e.g. ``"warp.optim.linear"``)
+        # resolves here carrying the public wrapper's loader, which differs from the
+        # source module's loader; without this guard that lookup would wipe the module.
+        if qualname is not None and user_modules[name].loader is not parent_loader:
             old_module = user_modules[name]
 
             # Unload the old module and recursively unload all of its dependents.
@@ -1925,9 +2396,168 @@ def _resolve_cpu_compiler_flags(module_flags, config_flags):
 
     Resolves ``None`` at the module level to the config value, and ``None``
     at the config level to ``"-march=native"`` (the default).
+
+    When ``warp-clang`` itself was built with AddressSanitizer, ``-fsanitize=address``
+    is appended automatically so JIT-compiled CPU kernels are instrumented to match the
+    host: the kernel's ``__asan_*`` callbacks and the host share one in-process runtime
+    and shadow memory. The flag also feeds the module hash, so instrumented and
+    non-instrumented objects never collide in the kernel cache.
     """
     flags = module_flags if module_flags is not None else config_flags
-    return flags if flags is not None else "-march=native"
+    flags = flags if flags is not None else "-march=native"
+
+    # runtime is None until wp.init(). Module hashing can happen during import
+    # for module="unique" kernels, so option resolution must not force initialization.
+    host_sanitizer = getattr(runtime, "clang_sanitizer", "")
+
+    # Asking for ASan instrumentation without an ASan-built warp-clang would produce
+    # kernels whose __asan_* references cannot resolve at load time. Fail loudly instead.
+    # Warp supports one active sanitizer at a time, so ASan is recognized only as the
+    # standalone token emitted by this path and by build_lib.py --sanitize=address.
+    has_address_sanitizer = "-fsanitize=address" in flags.split()
+
+    # Defer while the sanitizer status is unknown. wp.init() invalidates pre-init
+    # hashes/options so this check runs again once runtime.clang_sanitizer is known.
+    if has_address_sanitizer and host_sanitizer != "address" and runtime is not None:
+        raise RuntimeError(
+            "JIT AddressSanitizer support requires a warp-clang library built with "
+            "AddressSanitizer. Rebuild Warp with `build_lib.py --sanitize=address`, or "
+            "remove `-fsanitize=address` from the CPU compiler flags."
+        )
+
+    if host_sanitizer == "address" and not has_address_sanitizer:
+        flags = f"{flags} -fsanitize=address".strip()
+
+    return flags
+
+
+def _uses_march_native(flags: str) -> bool:
+    """Check whether ``-march=native`` appears as a distinct flag."""
+    return "-march=native" in flags.split()
+
+
+# Cached CPU feature set — computed once from LLVM after the native library is loaded.
+_cpu_feature_set_cache: frozenset[str] | None = None
+
+
+def _get_cpu_feature_set() -> frozenset[str]:
+    """Return the set of enabled ISA features on the host CPU.
+
+    The result is cached once the native library call completes (even if no
+    features are detected).  Returns an uncached empty frozenset when the
+    LLVM native library is unavailable, allowing a successful retry after
+    initialization.
+    """
+    global _cpu_feature_set_cache
+    if _cpu_feature_set_cache is not None:
+        return _cpu_feature_set_cache
+
+    if runtime is None or runtime.llvm is None:
+        return frozenset()
+
+    features_ptr = runtime.llvm.wp_get_host_cpu_features()
+    features_str = features_ptr.decode("utf-8") if features_ptr else ""
+    if features_str:
+        _cpu_feature_set_cache = frozenset(features_str.split(","))
+    else:
+        _cpu_feature_set_cache = frozenset()
+    return _cpu_feature_set_cache
+
+
+# Cached CPU toolchain version — computed once after the native library is loaded.
+_cpu_toolchain_version_cache: str | None = None
+
+
+def _get_cpu_toolchain_version() -> str:
+    """Return the LLVM version used by the CPU compiler, or an empty string if unavailable.
+
+    The version is cached only after the LLVM native library is available,
+    allowing a successful retry after initialization.
+    """
+    global _cpu_toolchain_version_cache
+    if _cpu_toolchain_version_cache is not None:
+        return _cpu_toolchain_version_cache
+
+    if runtime is None or runtime.llvm is None:
+        return ""
+
+    _cpu_toolchain_version_cache = runtime.get_llvm_version()
+    return _cpu_toolchain_version_cache
+
+
+def _get_cpu_target_hash(resolved_flags: str) -> str:
+    """Return a short hash identifying the CPU compilation target.
+
+    Args:
+        resolved_flags: Resolved CPU compiler flags for the module.
+
+    Returns:
+        An eight-character hash of the LLVM version and, for
+        ``-march=native``, host ISA features. Returns an empty string when
+        the LLVM native library is unavailable.
+    """
+    llvm_version = _get_cpu_toolchain_version()
+    if not llvm_version:
+        return ""
+
+    identity = ["warp-cpu-target-v1", f"llvm:{llvm_version}"]
+    if _uses_march_native(resolved_flags):
+        features = ",".join(sorted(_get_cpu_feature_set()))
+        identity.append(f"isa:{features}")
+
+    return hashlib.sha256("\n".join(identity).encode()).hexdigest()[:8]
+
+
+def _get_host_cpu_name() -> str:
+    """Return the host CPU model name as detected by LLVM."""
+    if runtime is None or runtime.llvm is None:
+        return "unknown"
+    name_ptr = runtime.llvm.wp_get_host_cpu_name()
+    return name_ptr.decode("utf-8") if name_ptr else "unknown"
+
+
+def _verify_library_version(lib, library_name: str, version_symbol: str, expected: str) -> None:
+    """Verify a loaded native library's version matches the expected Warp version.
+
+    Looks up ``version_symbol`` on the loaded library ``lib``, sets its ctypes signature, calls
+    it, and compares the result to ``expected``. This is a verifier, called for its
+    raise-on-mismatch effect, not an accessor. Only call it when the library is loaded; library
+    absence (e.g. ``self.llvm is None``) is the caller's concern.
+
+    Args:
+        lib: The loaded native library (a ctypes ``CDLL``).
+        library_name: Short library name used in messages (e.g. ``"warp"`` or ``"warp-clang"``).
+        version_symbol: Name of the exported no-argument function returning the version as bytes
+            (e.g. ``"wp_version"`` or ``"wp_warp_clang_version"``).
+        expected: The expected version (``warp.config.version``).
+
+    Raises:
+        RuntimeError: If the version cannot be read (missing symbol, NULL/empty return, or a
+            failed call/decode) or if the decoded version does not match ``expected``.
+    """
+    version_fn = getattr(lib, version_symbol, None)
+    if version_fn is None:
+        raise RuntimeError(f"The {library_name} native library does not export the version symbol '{version_symbol}'.")
+    version_fn.argtypes = []
+    version_fn.restype = ctypes.c_char_p
+
+    try:
+        version_ptr = version_fn()
+        loaded = version_ptr.decode("utf-8") if version_ptr else ""
+    except Exception as e:
+        raise RuntimeError(f"Failed to read the {library_name} native library version.") from e
+
+    if not loaded:
+        raise RuntimeError(f"The {library_name} native library returned an empty version string.")
+
+    if loaded != expected:
+        raise RuntimeError(
+            f"Version mismatch detected in the {library_name} native library.\n"
+            f"  Expected Warp version: {expected}\n"
+            f"  Loaded {library_name} library version: {loaded}\n"
+            f"  This may occur due to environment variables or multiple Warp installations.\n"
+            f"  Rebuild or reinstall Warp so the native library matches the Python package."
+        )
 
 
 # ModuleHasher computes the module hash based on all the kernels, module options,
@@ -1950,31 +2580,44 @@ class ModuleHasher:
         # start hashing the module
         ch = hashlib.sha256()
 
+        # module grid-stride default; hash_kernel folds each kernel's effective value
+        default_grid_stride = options.get("default_grid_stride", False)
+
         # hash all kernels: non-generic kernels are hashed directly,
         # generic kernels are hashed via their instantiated overloads
         for kernel in kernels:
             if kernel.is_generic:
                 for ovl in kernel.overloads.values():
-                    if not ovl.adj.skip_build:
-                        old_hash = ovl.hash
-                        ovl.hash = self.hash_kernel(ovl)
-                        # Only log hash changes when old hash was not None (unexpected changes)
-                        if warp.config.verbose and old_hash is not None and old_hash != ovl.hash:
-                            old_str = old_hash.hex()[:8]
-                            new_str = ovl.hash.hex()[:8] if ovl.hash else "None"
-                            print(f"[ModuleHasher] Generic kernel hash changed: {ovl.key} ({old_str} -> {new_str})")
-            else:
-                if not kernel.adj.skip_build:
-                    old_hash = kernel.hash
-                    kernel.hash = self.hash_kernel(kernel)
+                    old_hash = ovl.hash
+                    ovl.hash = self.hash_kernel(ovl, default_grid_stride)
                     # Only log hash changes when old hash was not None (unexpected changes)
-                    if warp.config.verbose and old_hash is not None and old_hash != kernel.hash:
+                    if (
+                        (warp.config.verbose or warp.config.log_level <= warp.LOG_DEBUG)
+                        and old_hash is not None
+                        and old_hash != ovl.hash
+                    ):
                         old_str = old_hash.hex()[:8]
-                        new_str = kernel.hash.hex()[:8] if kernel.hash else "None"
-                        print(f"[ModuleHasher] Kernel hash changed: {kernel.key} ({old_str} -> {new_str})")
+                        new_str = ovl.hash.hex()[:8] if ovl.hash else "None"
+                        log_debug(f"[ModuleHasher] Generic kernel hash changed: {ovl.key} ({old_str} -> {new_str})")
+            else:
+                old_hash = kernel.hash
+                kernel.hash = self.hash_kernel(kernel, default_grid_stride)
+                # Only log hash changes when old hash was not None (unexpected changes)
+                if (
+                    (warp.config.verbose or warp.config.log_level <= warp.LOG_DEBUG)
+                    and old_hash is not None
+                    and old_hash != kernel.hash
+                ):
+                    old_str = old_hash.hex()[:8]
+                    new_str = kernel.hash.hex()[:8] if kernel.hash else "None"
+                    log_debug(f"[ModuleHasher] Kernel hash changed: {kernel.key} ({old_str} -> {new_str})")
+
+        # Canonicalize the unique codegen roots using the same full content digest
+        # that defines module identity. ModuleBuilder consumes this ordered view.
+        self.unique_kernels = dict(sorted(self.unique_kernels.items()))
 
         # include all unique kernels in the module hash
-        for kernel_hash in sorted(self.unique_kernels.keys()):
+        for kernel_hash in self.unique_kernels:
             ch.update(kernel_hash)
 
         # configuration parameters
@@ -1982,22 +2625,59 @@ class ModuleHasher:
             s = f"{opt}:{options[opt]}"
             ch.update(bytes(s, "utf-8"))
 
+        # Note: cuda_output defaults to None in the options dict and is not
+        # resolved before hashing, so modules with different cuda_output
+        # configs get the same hash. This is fine because cuda_output only
+        # affects the output filename (.ptx vs .cubin), not the binary
+        # content — different values produce different cache files.
+        # Options that affect the binary content (like mode) must be
+        # resolved in resolve_options() so the hash distinguishes them.
+
         # save the module hash
         self.hash = ch.digest()
 
-    def hash_kernel(self, kernel: Kernel) -> bytes:
+    def hash_kernel(self, kernel: Kernel, default_grid_stride: bool) -> bytes:
         # NOTE: We only hash non-generic kernels, so we don't traverse kernel overloads here.
 
         ch = hashlib.sha256()
+        self._hash_kernel_identity(ch, kernel)
 
-        ch.update(bytes(kernel.key, "utf-8"))
-        ch.update(self.hash_adjoint(kernel.adj))
+        # Record the resolved grid_stride for launches to read. No separate salt: an explicit choice
+        # rides on kernel.options, an inherited default on the "default_grid_stride" module option.
+        kernel.grid_stride = warp._src.codegen.resolve_grid_stride(kernel.options, default_grid_stride)
 
         h = ch.digest()
 
         self.unique_kernels[h] = kernel
 
         return h
+
+    def _hash_kernel_identity(self, ch, kernel: Kernel) -> None:
+        # Hash a kernel's content identity. Shared by hash_kernel() and the unique-module salt so the
+        # two can't drift. Options change generated code, so fold them by value, sorted for determinism.
+        # Values are stringified, so option types need a deterministic str() (scalars, tuples of scalars,
+        # bools, etc.); avoid options whose str() is id-based (e.g. "<object at 0x...>"), stable within a
+        # process but not across runs.
+        ch.update(bytes(kernel.key, "utf-8"))
+        for opt in sorted(kernel.options):
+            ch.update(bytes(f"{opt}:{kernel.options[opt]}", "utf-8"))
+        ch.update(self.hash_adjoint(kernel.adj))
+        ch.update(self._hash_kernel_return_annotation(kernel))
+
+    @staticmethod
+    def _hash_kernel_return_annotation(kernel: Kernel) -> bytes:
+        # Kernels still cannot return values. Hash non-None return annotations
+        # so an aliased invalid annotation cannot reuse a valid unique-module
+        # kernel before build-time validation rejects it.
+        if kernel.return_annotation is None:
+            return b""
+
+        try:
+            annotation = warp._src.types.get_type_code(kernel.return_annotation)
+        except TypeError:
+            annotation = repr(kernel.return_annotation)
+
+        return bytes(f"return:{annotation}", "utf-8")
 
     def hash_function(self, func: Function) -> bytes:
         # NOTE: This method hashes all possible overloads that a function call could resolve to.
@@ -2044,6 +2724,30 @@ class ModuleHasher:
         self.functions_in_progress.remove(func)
 
         return h
+
+    @staticmethod
+    def hash_builtin_function(func: Function) -> bytes:
+        """Hash the identity of a built-in function used as a specialization input.
+
+        Built-in function targets do not add module dependency edges, but they
+        still change generated code. Including their stable identity in the
+        module hash prevents a cached module compiled for one built-in target
+        from being reused after the target changes.
+
+        Args:
+            func: Built-in function to hash.
+
+        Returns:
+            Digest bytes representing the built-in function identity.
+        """
+
+        ch = hashlib.sha256()
+
+        ch.update(bytes("builtin", "utf-8"))
+        ch.update(bytes(func.key, "utf-8"))
+        ch.update(bytes(func.native_func, "utf-8"))
+
+        return ch.digest()
 
     def hash_adjoint(self, adj: warp._src.codegen.Adjoint) -> bytes:
         # NOTE: We don't cache adjoint hashes, because adjoints are always unique.
@@ -2095,7 +2799,10 @@ class ModuleHasher:
         # hash referenced functions
         for f in functions.keys():
             if f not in self.functions_in_progress:
-                ch.update(self.hash_function(f))
+                if f.is_builtin():
+                    ch.update(self.hash_builtin_function(f))
+                else:
+                    ch.update(self.hash_function(f))
 
         return ch.digest()
 
@@ -2107,6 +2814,9 @@ class ModuleHasher:
             return bytes(ctypes.c_float(value))
         elif isinstance(value, warp._src.types.float16):
             # float16 is a special case
+            return bytes(ctypes.c_float(value.value))
+        elif isinstance(value, warp._src.types.bfloat16):
+            # bfloat16 is a special case
             return bytes(ctypes.c_float(value.value))
         elif isinstance(value, tuple(warp._src.types.scalar_and_bool_types)):
             return bytes(value._type_(value.value))
@@ -2148,6 +2858,12 @@ class ModuleBuilder:
         for func in self.deferred_functions:
             self.build_function(func)
 
+        # propagate used_by_backward_kernel now that the full call graph is known
+        self._propagate_used_by_backward_kernel()
+
+        # propagate callee replay/reverse shared-memory needs into backward-kernel sizing
+        self._propagate_backward_shared_memory()
+
     def build_struct_recursive(self, struct: warp._src.codegen.Struct):
         structs = []
 
@@ -2170,14 +2886,78 @@ class ModuleBuilder:
     def build_struct(self, struct):
         self.structs[struct] = None
 
+    @staticmethod
+    def _kernel_has_invalid_return_annotation(kernel):
+        return kernel.return_annotation is not None
+
+    @staticmethod
+    def _kernel_has_value_return(kernel):
+        func_def = kernel.adj.tree.body[0]
+        stack = list(func_def.body)
+        while stack:
+            node = stack.pop()
+            if isinstance(node, ast.Return):
+                if node.value is not None:
+                    return True
+                continue
+            elif isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef, ast.Lambda, ast.ClassDef)):
+                continue
+
+            stack.extend(ast.iter_child_nodes(node))
+
+        return False
+
+    def _collect_struct_dependencies(self, struct_type, struct_hashes):
+        struct_type = warp._src.codegen.strip_reference(struct_type)
+        if not isinstance(struct_type, warp._src.codegen.Struct):
+            return
+
+        if struct_type.hash in struct_hashes:
+            return
+
+        struct_hashes.add(struct_type.hash)
+        for var in struct_type.vars.values():
+            self._collect_struct_dependencies(var.type, struct_hashes)
+
+    def _collect_tile_helper_structs_from_type(self, var_type, struct_hashes):
+        var_type = warp._src.codegen.strip_reference(var_type)
+        if warp._src.types.is_tile(var_type) or warp._src.types.is_tile_stack(var_type):
+            self._collect_struct_dependencies(var_type.dtype, struct_hashes)
+
+    def _get_tile_helper_struct_hashes(self):
+        struct_hashes = set()
+
+        def visit_var(var):
+            self._collect_tile_helper_structs_from_type(var.type, struct_hashes)
+
+        def visit_adjoint(adj):
+            for var in adj.variables:
+                visit_var(var)
+            if adj.return_var is not None:
+                if isinstance(adj.return_var, Sequence) and not isinstance(adj.return_var, (str, bytes)):
+                    for var in adj.return_var:
+                        visit_var(var)
+                else:
+                    visit_var(adj.return_var)
+
+        for kernel in self.kernels:
+            visit_adjoint(kernel.adj)
+        for func in self.functions.keys():
+            visit_adjoint(func.adj)
+
+        return struct_hashes
+
     def build_kernel(self, kernel):
         if kernel.options.get("enable_backward", True):
             kernel.adj.used_by_backward_kernel = True
 
+        if self._kernel_has_invalid_return_annotation(kernel) or self._kernel_has_value_return(kernel):
+            raise WarpCodegenTypeError(f"'{kernel.key}': {_KERNEL_RETURN_ERROR}")
+
         kernel.adj.build(self)
 
         if kernel.adj.return_var is not None:
-            raise WarpCodegenTypeError(f"'{kernel.key}': Error, kernels can't have return values")
+            raise WarpCodegenTypeError(f"'{kernel.key}': {_KERNEL_RETURN_ERROR}")
 
     def build_function(self, func):
         if func in self.functions:
@@ -2188,16 +2968,97 @@ class ModuleBuilder:
             # use dict to preserve import order
             self.functions[func] = None
 
+    def _propagate_used_by_backward_kernel(self):
+        # build_function() memoizes, so a helper built from a forward-only path before a backward
+        # kernel reaches it keeps its callees stubbed; re-propagate across the graph to a fixpoint.
+        worklist = [obj.adj for obj in (*self.kernels, *self.functions) if obj.adj.used_by_backward_kernel]
+        # worklist algorithm: an adj is enqueued only on a False->True flip, so the loop exits even on cycles
+        while worklist:
+            adj = worklist.pop()
+            for callee in adj.called_user_functions:
+                if not callee.adj.used_by_backward_kernel:
+                    callee.adj.used_by_backward_kernel = True
+                    worklist.append(callee.adj)
+        # backward use is final only now, so this is where wp.ref[T] calls recorded by
+        # add_call are rejected (a manual adjoint may also have been registered since)
+        for obj in (*self.kernels, *self.functions):
+            adj = obj.adj
+            if not adj.used_by_backward_kernel:
+                continue
+            for callee in adj.unvalidated_ref_calls:
+                if adj.has_manual_ref_adjoint(callee):
+                    continue
+                scope = "function" if adj.is_user_function else "kernel"
+                raise WarpCodegenError(
+                    f"In {scope} '{adj.fun_name}': "
+                    f"Cannot call '{callee.key}' with wp.ref[T] parameters from a backward-enabled "
+                    "kernel. Use enable_backward=False on the kernel, or switch to @wp.func_native "
+                    "with adj_snippet for a manually written adjoint."
+                )
+
+    def _propagate_backward_shared_memory(self):
+        # a backward call site replays the callee's forward, then calls its reverse; the two frames
+        # pop between the calls, so the larger one bounds the contribution. Custom grad/replay
+        # bodies are forward-emitted with no gradient buffers, hence counted once
+        adjs = [obj.adj for obj in (*self.functions, *self.kernels)]
+
+        # make sure custom grads/replays are built before reading their rooflines
+        # (callees reached through function-valued arguments are not in deferred_functions)
+        for adj in adjs:
+            for callee in adj.called_user_functions:
+                for extra_fn in (callee.custom_grad_func, callee.custom_replay_func):
+                    if extra_fn is not None:
+                        self.build_function(extra_fn)
+
+        # one pass in callees-before-callers order reaches the fixpoint: build_function()
+        # registers a function only after its callees finished building, so self.functions
+        # insertion order is topological, and kernels are roots
+        folded = set()
+        for adj in adjs:
+            required = adj.max_required_extra_shared_memory_backward
+            for callee in adj.called_user_functions:
+                if callee.custom_replay_func is not None:
+                    replay = callee.custom_replay_func.adj.get_total_required_shared()
+                else:
+                    replay = callee.adj.get_total_required_shared()
+                if callee.custom_grad_func is not None:
+                    reverse = callee.custom_grad_func.adj.get_total_required_shared()
+                elif callee.adj not in folded:
+                    # fail loudly instead of silently under-reserving
+                    raise RuntimeError(
+                        f"Cannot size backward shared memory for '{adj.fun_name}': callee '{callee.key}' was not "
+                        "sized first; the call graph should be acyclic and functions registered callees-first"
+                    )
+                else:
+                    reverse = callee.adj.get_total_required_shared_backward()
+                # max: the replay frame pops before the reverse frame pushes, so the two never coexist
+                required = max(required, replay, reverse)
+            adj.max_required_extra_shared_memory_backward = required
+            folded.add(adj)
+
     def build_meta(self):
         meta = {}
 
         for kernel in self.kernels:
             name = kernel.get_mangled_name()
+            options = self.options | kernel.options
 
             meta[name + "_cuda_kernel_forward_smem_bytes"] = kernel.adj.get_total_required_shared()
-            meta[name + "_cuda_kernel_backward_smem_bytes"] = kernel.adj.get_total_required_shared() * 2
+            if options["enable_backward"]:
+                backward_smem_bytes = kernel.adj.get_total_required_shared_backward()
+            else:
+                # no backward kernel is generated, so there is nothing to reserve
+                backward_smem_bytes = 0
+            meta[name + "_cuda_kernel_backward_smem_bytes"] = backward_smem_bytes
 
         return meta
+
+    def get_link_inputs(self):
+        """Return deterministic snapshots of native link inputs."""
+        return (
+            [self.ltoirs[key] for key in sorted(self.ltoirs)],
+            [self.fatbins[key] for key in sorted(self.fatbins)],
+        )
 
     def _codegen_functions(self, functions, device, forward_only=False, reverse_only=False):
         """Helper to generate code for a list of functions.
@@ -2240,16 +3101,21 @@ class ModuleBuilder:
         # code-gen LTO forward declarations
         if len(self.ltoirs_decl) > 0:
             source += 'extern "C" {\n'
-            for fwd in self.ltoirs_decl.values():
-                source += fwd + "\n"
+            # IMPORTANT: Sort by symbol so LTO discovery order cannot change the generated source.
+            for symbol in sorted(self.ltoirs_decl):
+                source += self.ltoirs_decl[symbol] + "\n"
             source += "}\n"
 
         # code-gen structs
+        tile_helper_structs = self._get_tile_helper_struct_hashes()
         visited_structs = set()
         for struct in self.structs.keys():
             # avoid emitting duplicates
             if struct.hash not in visited_structs:
-                source += warp._src.codegen.codegen_struct(struct)
+                source += warp._src.codegen.codegen_struct(
+                    struct,
+                    include_tile_helpers=struct.hash in tile_helper_structs,
+                )
                 visited_structs.add(struct.hash)
 
         # Three-pass code generation:
@@ -2289,11 +3155,19 @@ class ModuleBuilder:
             source += warp._src.codegen.codegen_kernel(kernel, device=device, options=self.options)
             source += warp._src.codegen.codegen_module(kernel, device=device, options=self.options)
 
+        # Detect whether this module uses bfloat16; if not, define WP_NO_BFLOAT16
+        # to skip compiling bfloat16 overloads in builtin.h (significant LLVM speedup).
+        type_defines = "" if "bfloat16" in source else "#define WP_NO_BFLOAT16\n"
+
         # add headers
         if device == "cpu":
-            source = warp._src.codegen.cpu_module_header.format(block_dim=self.options["block_dim"]) + source
+            source = (
+                type_defines + warp._src.codegen.cpu_module_header.format(block_dim=self.options["block_dim"]) + source
+            )
         else:
-            source = warp._src.codegen.cuda_module_header.format(block_dim=self.options["block_dim"]) + source
+            source = (
+                type_defines + warp._src.codegen.cuda_module_header.format(block_dim=self.options["block_dim"]) + source
+            )
 
         return source
 
@@ -2312,12 +3186,27 @@ class ModuleExec:
         instance.handle = None
         return instance
 
-    def __init__(self, handle, module_hash, device, meta):
+    def __init__(
+        self,
+        handle,
+        module_hash,
+        device,
+        meta,
+        block_dim: int,
+        compile_arch: int | None = None,
+        det_launch_meta_map: dict[str, DeterministicMeta] | None = None,
+    ):
         self.handle = handle
         self.module_hash = module_hash
         self.device = device
         self.kernel_hooks = {}
         self.meta = meta
+        self.block_dim = block_dim
+        self.det_launch_meta_map = det_launch_meta_map if det_launch_meta_map is not None else {}
+        # Compute capability the loaded binary was actually compiled for (None for
+        # CPU). Cluster classification must use this frozen target, not the current
+        # global config, which can change after the module is loaded.
+        self.compile_arch = compile_arch
 
     # release the loaded module
     def __del__(self):
@@ -2335,14 +3224,16 @@ class ModuleExec:
 
     # lookup and cache kernel entry points
     def get_kernel_hooks(self, kernel) -> KernelHooks:
-        # Use kernel.adj as a unique key for cache lookups instead of the kernel itself.
-        # This avoids holding a reference to the kernel and is faster than using
-        # a WeakKeyDictionary with kernels as keys.
-        hooks = self.kernel_hooks.get(kernel.adj)
+        # Key by the mangled name (compiled-symbol identity), not kernel.adj, which pinned one
+        # Adjoint per closure-recreated kernel -- a leak the live-kernel WeakSet can't reclaim.
+        # Read the cached name directly to avoid Python method-call overhead on every launch.
+        name = kernel._mangled_name
+        if name is None:
+            name = kernel.get_mangled_name()
+
+        hooks = self.kernel_hooks.get(name)
         if hooks is not None:
             return hooks
-
-        name = kernel.get_mangled_name()
 
         options = kernel.module.options | kernel.options
 
@@ -2367,19 +3258,81 @@ class ModuleExec:
             # configure kernels maximum shared memory size
             max_smem_bytes = self.device.max_shared_memory_per_block
 
-            if not runtime.core.wp_cuda_configure_kernel_shared_memory(forward_kernel, forward_smem_bytes):
-                print(
-                    f"Warning: Failed to configure kernel dynamic shared memory for this device, tried to configure {forward_name} kernel for {forward_smem_bytes} bytes, but maximum available is {max_smem_bytes}"
-                )
+            def configure_smem(kernel_func, direction: str, requested: int) -> str | None:
+                """Configure dynamic shared memory, warning and returning a shortfall clause on failure."""
+                if runtime.core.wp_cuda_configure_kernel_shared_memory(kernel_func, requested):
+                    return None
 
-            if options["enable_backward"] and not runtime.core.wp_cuda_configure_kernel_shared_memory(
-                backward_kernel, backward_smem_bytes
-            ):
-                print(
-                    f"Warning: Failed to configure kernel dynamic shared memory for this device, tried to configure {backward_name} kernel for {backward_smem_bytes} bytes, but maximum available is {max_smem_bytes}"
+                static_smem_bytes = runtime.core.wp_cuda_get_kernel_static_shared_memory(
+                    self.device.context, kernel_func
                 )
+                shortfall = _smem_shortfall_clause(self.block_dim, requested, static_smem_bytes, max_smem_bytes)
+                if shortfall is None:
+                    # The driver rejected the request for some reason other than overflow, or the
+                    # static size is unknown, so there is no budget to report.
+                    log_warning(
+                        f"Failed to configure {requested} bytes of dynamic shared memory for kernel "
+                        f"'{kernel.key}' ({direction}) on {self.device.alias}."
+                    )
+                    return None
 
-            hooks = KernelHooks(forward_kernel, backward_kernel, forward_smem_bytes, backward_smem_bytes)
+                log_warning(
+                    f"Failed to configure dynamic shared memory for kernel '{kernel.key}' ({direction}) on "
+                    f"{self.device.alias}: requests {requested} bytes, {shortfall}."
+                )
+                return shortfall
+
+            forward_smem_shortfall = configure_smem(forward_kernel, "forward", forward_smem_bytes)
+            backward_smem_shortfall = (
+                configure_smem(backward_kernel, "backward", backward_smem_bytes) if options["enable_backward"] else None
+            )
+
+            # Resolve the effective cluster_dim once here (cached on the hooks)
+            # and configure the cluster attribute on the loaded CUfunction(s).
+            # status: "active" configures the attribute, "ignored" stays
+            # unclustered, "dropped" raises; see _cluster_dim_target_status.
+            effective_cluster_dim = 1
+            cluster_dim = _normalize_cluster_dim(options.get("cluster_dim", 1))
+            if cluster_dim != 1:
+                # Classify against the target the loaded binary was compiled for,
+                # frozen on this ModuleExec at load time. Re-reading the global
+                # config here would misclassify an already-loaded module if the
+                # config changed between load and first launch.
+                compile_arch = self.compile_arch
+                status = _cluster_dim_target_status(self.device.arch, compile_arch)
+                if status == "dropped":
+                    raise RuntimeError(
+                        f"Kernel {name!r} requests cluster_dim={cluster_dim} on {self.device.alias} "
+                        f"(sm_{self.device.arch}), but the module was compiled for sm_{compile_arch}, where "
+                        f"thread block clusters are unavailable and the cluster attribute is dropped. Raise "
+                        f"warp.config.ptx_target_arch to >= 90 or build CUBIN for this device to use "
+                        f"clustering, or remove cluster_dim."
+                    )
+                if status == "active":
+                    effective_cluster_dim = cluster_dim
+                    if not runtime.core.wp_cuda_set_kernel_cluster_attrs(forward_kernel, cluster_dim, 1, 1):
+                        log_warning(
+                            f"Failed to set cluster attributes on {forward_name} for "
+                            f"cluster_dim={cluster_dim}; launches may fail on this device"
+                        )
+                    if options["enable_backward"] and not runtime.core.wp_cuda_set_kernel_cluster_attrs(
+                        backward_kernel, cluster_dim, 1, 1
+                    ):
+                        log_warning(
+                            f"Failed to set cluster attributes on {backward_name} for "
+                            f"cluster_dim={cluster_dim}; launches may fail on this device"
+                        )
+
+            hooks = KernelHooks(
+                forward_kernel,
+                backward_kernel,
+                forward_smem_bytes,
+                backward_smem_bytes,
+                cluster_dim=effective_cluster_dim,
+                det_launch_meta=self.det_launch_meta_map.get(name),
+                forward_smem_shortfall=forward_smem_shortfall,
+                backward_smem_shortfall=backward_smem_shortfall,
+            )
 
         else:
             func = ctypes.CFUNCTYPE(None)
@@ -2396,9 +3349,9 @@ class ModuleExec:
             else:
                 backward = None
 
-            hooks = KernelHooks(forward, backward)
+            hooks = KernelHooks(forward, backward, det_launch_meta=self.det_launch_meta_map.get(name))
 
-        self.kernel_hooks[kernel.adj] = hooks
+        self.kernel_hooks[name] = hooks
         return hooks
 
 
@@ -2419,6 +3372,23 @@ def _check_and_raise_long_path_error(e: FileNotFoundError):
         f"File path '{e.filename}' exceeds 259 characters, long-path support is required for this operation. "
         "See https://learn.microsoft.com/en-us/windows/win32/fileio/maximum-file-path-limitation for more information."
     ) from e
+
+
+def _raise_recorded_build_error(build_error: Exception) -> NoReturn:
+    """Re-raise a build error recorded by an earlier failed build.
+
+    Raising the recorded exception itself appends the current frames to its
+    ``__traceback__`` every time, so a kernel relaunched in a loop accumulates
+    one traceback per attempt. Building a fresh instance avoids that. If the
+    type cannot be rebuilt from its ``args``, re-raise the original and accept
+    the growing traceback, since reporting the real error matters more.
+    """
+    try:
+        replay = type(build_error)(*build_error.args)
+    except Exception:
+        raise build_error from None
+
+    raise replay from None
 
 
 # -----------------------------------------------------
@@ -2450,8 +3420,8 @@ class Module:
         # executable modules currently loaded
         self.execs = {}  # ((device.context, blockdim): ModuleExec)
 
-        # set of device contexts where the build has failed
-        self.failed_builds = set()
+        # (device context, block_dim) variants whose build failed, mapped to the error that failed it
+        self.failed_builds = {}
 
         # hash data, including the module hash. Module may store multiple hashes (one per block_dim used)
         self.hashers = {}
@@ -2467,10 +3437,16 @@ class Module:
         # Indicates whether the module has functions or kernels with unresolved static expressions.
         self.has_unresolved_static_expressions = False
 
+        # Set while a module="unique" module awaits its dedup decision: the dependency scan
+        # runs only if the module is kept, so a duplicate never creates edges to detach.
+        self.defer_reference_scan = False
+
         self.options = {
             "max_unroll": warp.config.max_unroll,
             "enable_backward": warp.config.enable_backward,
             "enable_mathdx_gemm": None,
+            "enable_mathdx_solver": None,
+            "enable_mathdx_fft": None,
             "fast_math": False,
             "fuse_fp": True,
             "lineinfo": warp.config.lineinfo,
@@ -2481,6 +3457,9 @@ class Module:
             "block_dim": 256,
             "compile_time_trace": warp.config.compile_time_trace,
             "strip_hash": False,
+            "deterministic": warp.config.deterministic,
+            "deterministic_max_records": warp.config.deterministic_max_records,
+            "default_grid_stride": None,  # None means inherit warp.config.default_grid_stride
         }
 
         # Module dependencies are determined by scanning each function
@@ -2491,23 +3470,34 @@ class Module:
         # dependents, so that they will be re-hashed and reloaded on the next launch.
         # -> See ``get_module()``
 
+        # Dependency edges are bidirectional: if A.references contains B, then
+        # B.dependents must contain A. Modules discarded during registration must
+        # call _detach_references() before becoming unreachable.
         self.references = set()  # modules whose content we depend on
         self.dependents = set()  # modules that depend on our content
 
-    def resolve_options(self, config) -> dict:
+    def resolve_options(self, config, block_dim: int | None = None) -> dict:
         """Return a fully-resolved copy of the module options.
 
         Resolves ``None`` sentinels by falling back to ``config`` values and
         hardcoded defaults. Also includes global config flags that affect
         compilation, so downstream consumers never need to read config directly.
+
+        When ``block_dim`` is supplied, it overrides ``self.options["block_dim"]``
+        in the returned dict. This lets ``Module.load`` resolve a per-load
+        ``block_dim`` variant without mutating the module-level default.
         """
         options = dict(self.options)
+        if block_dim is not None:
+            options["block_dim"] = block_dim
 
         # Resolve None-means-inherit options
         if options["mode"] is None:
             options["mode"] = config.mode
         if options["optimization_level"] is None:
             options["optimization_level"] = config.optimization_level
+        if "cluster_dim" in options:
+            options["cluster_dim"] = _normalize_cluster_dim(options["cluster_dim"])
         # None means "use target-specific default": O2 for CPU, O3 for CUDA.
         # Resolved at compile time in _compile() so the hash distinguishes
         # explicit levels from the default.
@@ -2515,19 +3505,51 @@ class Module:
             options["cpu_compiler_flags"], config.cpu_compiler_flags
         )
 
+        # Resolve None-means-inherit for enable_mathdx_* flags
+        if options["enable_mathdx_gemm"] is None:
+            options["enable_mathdx_gemm"] = config.enable_mathdx_gemm
+        if options["enable_mathdx_solver"] is None:
+            options["enable_mathdx_solver"] = config.enable_mathdx_solver
+        if options["enable_mathdx_fft"] is None:
+            options["enable_mathdx_fft"] = config.enable_mathdx_fft
+
+        if not isinstance(options["deterministic"], warp.config.DeterministicMode):
+            raise ValueError(f"deterministic must be a warp.DeterministicMode value, got {options['deterministic']!r}")
+
+        deterministic_max_records = options["deterministic_max_records"]
+        if isinstance(deterministic_max_records, bool):
+            raise TypeError("deterministic_max_records must be a non-negative integer, got bool")
+        try:
+            deterministic_max_records = operator.index(deterministic_max_records)
+        except TypeError as e:
+            raise TypeError(
+                "deterministic_max_records must be a non-negative integer, "
+                f"got {type(deterministic_max_records).__name__}"
+            ) from e
+        if deterministic_max_records < 0:
+            raise ValueError(f"deterministic_max_records must be non-negative, got {deterministic_max_records}")
+        options["deterministic_max_records"] = deterministic_max_records
+
+        if options["default_grid_stride"] is None:
+            options["default_grid_stride"] = config.default_grid_stride
+
         # Fold in global config flags that affect compilation
         options["verify_fp"] = config.verify_fp
         options["line_directives"] = config.line_directives
         options["enable_vector_component_overwrites"] = config.enable_vector_component_overwrites
+        options["llvm_cuda"] = config.llvm_cuda
+        options["use_precompiled_headers"] = config.use_precompiled_headers
+        options["verify_autograd_array_access"] = config.verify_autograd_array_access
+
+        # Resolve None-means-autodetect for enable_tiles_in_stack_memory
+        enable_tiles = config.enable_tiles_in_stack_memory
+        if enable_tiles is None:
+            enable_tiles = machine_architecture() == "aarch64"
+        options["enable_tiles_in_stack_memory"] = enable_tiles
 
         return options
 
-    def __getattr__(self, name):
-        from warp._src.utils import get_deprecated_method  # noqa: PLC0415
-
-        return get_deprecated_method(self, "warp.Module", name)
-
-    @synchronized
+    @synchronized()
     def increment_id(self) -> int:
         self.cpu_exec_id += 1
         return self.cpu_exec_id
@@ -2549,7 +3571,8 @@ class Module:
         if kernel.adj.has_unresolved_static_expressions:
             self.has_unresolved_static_expressions = True
 
-        self._find_references(kernel.adj)
+        if not self.defer_reference_scan:
+            self._find_references(kernel.adj)
 
         # for a reload of module on next launch
         self.mark_modified()
@@ -2629,6 +3652,12 @@ class Module:
         # reference counting GC to collect kernels that have gone out of scope.
         return list(self._live_kernels)
 
+    def _detach_references(self):
+        """Remove this module from the dependent sets of modules it references."""
+        for ref in tuple(self.references):
+            ref.dependents.discard(self)
+        self.references.clear()
+
     # find kernel corresponding to a Python function
     def _find_kernel(self, func):
         qualname = warp._src.codegen.make_full_qualified_name(func)
@@ -2642,16 +3671,29 @@ class Module:
                 self.references.add(ref)
                 ref.dependents.add(self)
 
-        # scan for function calls
-        for node in ast.walk(adj.tree):
-            if isinstance(node, ast.Call):
+        callable_arg_values = getattr(adj, "callable_arg_values", None) or {}
+
+        # scan for function calls and kernel-local function bindings. ``reference_nodes`` shares
+        # a single AST traversal with Adjoint.get_references; it also yields Name/Attribute
+        # nodes, which this dependency scan ignores.
+        for node in adj.reference_nodes():
+            if type(node) is ast.Call:
                 try:
                     # try to resolve the function
-                    func, _ = adj.resolve_static_expression(node.func, eval_types=False)
+                    func = warp._src.codegen.resolve_reference_call_func(adj, node, callable_arg_values)
 
                     # if this is a user-defined function, add a module reference
                     if isinstance(func, warp._src.context.Function) and func.module is not None:
                         add_ref(func.module)
+
+                    if isinstance(func, warp._src.context.Function) and not func.is_builtin():
+                        # Function targets can come from arguments or defaults;
+                        # either way their modules must invalidate this module.
+                        for callable_func in warp._src.codegen.iter_call_callable_arg_targets(
+                            adj, func, node, callable_arg_values
+                        ):
+                            if not callable_func.is_builtin() and callable_func.module is not None:
+                                add_ref(callable_func.module)
 
                 except Exception:
                     # Lookups may fail for builtins, but that's ok.
@@ -2659,11 +3701,29 @@ class Module:
                     # and that's ok too (not an external reference).
                     pass
 
+            elif type(node) is ast.Assign:
+                # A function bound to a kernel-local (`f = mod.func`) or to several locals via
+                # tuple unpacking (`f, g = mod.a, mod.b`) is later called through the local(s),
+                # so the ast.Call above resolves to the local rather than to the function.
+                # Resolve each right-hand side here so the dependency on the bound function's
+                # module is still registered, mirroring Adjoint.get_references. Without this,
+                # reloading the bound function's module would not unload the dependent kernel
+                # and a stale executable could be reused.
+                rhs_nodes = node.value.elts if isinstance(node.value, ast.Tuple) else [node.value]
+                for rhs_node in rhs_nodes:
+                    try:
+                        rhs_func, _ = adj.resolve_static_expression(rhs_node, eval_types=False)
+                        if isinstance(rhs_func, warp._src.context.Function) and rhs_func.module is not None:
+                            add_ref(rhs_func.module)
+                    except Exception:
+                        pass
+
         # scan for structs
         for arg in adj.args:
             if isinstance(arg.type, warp._src.codegen.Struct) and arg.type.module is not None:
                 add_ref(arg.type.module)
 
+    @synchronized(_codegen_lock)
     def hash_module(self) -> bytes:
         """Get the hash of the module for the current block_dim.
 
@@ -2675,26 +3735,63 @@ class Module:
         self.resolved_options[block_dim] = options
         return self.hashers[block_dim].get_hash()
 
+    @synchronized(_codegen_lock)
     def get_module_hash(self, block_dim: int | None = None) -> bytes:
-        """Get the hash of the module for the current block_dim.
+        """Get the hash of the module for a block_dim variant.
 
-        If a hash has not been computed for the current block_dim, it will be computed and cached.
+        If ``block_dim`` is ``None``, use the module-level default. If the
+        variant hash has not been computed yet, compute and cache it.
         """
         if block_dim is None:
             block_dim = self.options["block_dim"]
 
-        if self.has_unresolved_static_expressions:
-            options = self.resolve_options(warp.config)
-            builder_options = options | {"output_arch": None}
-            _ = ModuleBuilder(self, builder_options)
-            self.has_unresolved_static_expressions = False
+        # Both branches below mutate shared ``@wp.func`` adjoint state
+        # (``ModuleBuilder`` runs ``adj.build`` to resolve deferred
+        # ``wp.static`` expressions; ``ModuleHasher`` reads the
+        # resulting adjoint blocks via ``hash_adjoint``). The two
+        # operations are stages of one logical "compute module hash"
+        # critical section, so they live in a single ``_codegen_lock``
+        # block. Splitting the lock per stage opens a window where
+        # another thread can re-run ``adj.build`` on a shared helper
+        # and clobber the state this thread is about to hash.
+        if self.has_unresolved_static_expressions or block_dim not in self.hashers:
+            with _codegen_lock:
+                if self.has_unresolved_static_expressions:
+                    options = self.resolve_options(warp.config, block_dim=block_dim)
+                    builder_options = options | {"output_arch": None, "block_dim": block_dim}
+                    _ = ModuleBuilder(self, builder_options)
+                    self.has_unresolved_static_expressions = False
 
-        if block_dim not in self.hashers:
-            options = self.resolve_options(warp.config)
-            self.hashers[block_dim] = ModuleHasher(self._get_live_kernels(), options)
-            self.resolved_options[block_dim] = options
+                if block_dim not in self.hashers:
+                    options = self.resolve_options(warp.config, block_dim=block_dim)
+                    self.hashers[block_dim] = ModuleHasher(self._get_live_kernels(), options)
+                    self.resolved_options[block_dim] = options
 
         return self.hashers[block_dim].get_hash()
+
+    def _snapshot_deterministic_metadata(
+        self, block_dim: int, options: dict, rebuild: bool
+    ) -> dict[str, DeterministicMeta]:
+        """Capture per-kernel launch metadata for the module variant being loaded, keyed by mangled name.
+
+        ``rebuild`` is False after a fresh compile, which already built the
+        adjoints with these options; ``output_arch=None`` avoids firing tile LTO.
+        """
+        if options.get("deterministic") == warp.config.DeterministicMode.NOT_GUARANTEED:
+            return {}
+
+        hasher = self.hashers.get(block_dim)
+        if hasher is None:
+            return {}
+
+        builder_options = options | {"output_arch": None}
+        snapshot = {}
+        with _codegen_lock:
+            for kernel in hasher.get_unique_kernels():
+                if rebuild:
+                    kernel.adj.build(None, builder_options)
+                snapshot[kernel.get_mangled_name()] = kernel.adj.det_meta
+        return snapshot
 
     def _use_ptx(self, device) -> bool:
         return device.get_cuda_output_format(self.options.get("cuda_output")) == "ptx"
@@ -2720,17 +3817,34 @@ class Module:
         return device.get_cuda_compile_arch()
 
     def _get_compile_output_name(
-        self, device: Device | None, output_arch: int | None = None, arch_suffix: str = "", use_ptx: bool | None = None
+        self,
+        device: Device | None,
+        output_arch: int | None = None,
+        arch_suffix: str = "",
+        use_ptx: bool | None = None,
+        block_dim: int | None = None,
     ) -> str:
         """Get the filename to use for the compiled module binary.
 
         This is only the filename, e.g. ``wp___main___0340cd1.sm86.ptx`` or
         ``wp___main___0340cd1.sm90a.cubin`` when an arch suffix is active.
         It should be used to form a path.
+
+        For CPU targets, a short hash of the LLVM version is included in the
+        filename. When compiling with ``-march=native``, the hash also includes
+        the host CPU's ISA features (e.g. ``wp___main___0340cd1.cpu1a2b3c4d.o``).
+        This distinguishes incompatible CPU objects without affecting the shared
+        module directory and its CUDA caches.
         """
-        module_name_short = self.get_module_identifier()
+        module_name_short = self.get_module_identifier(block_dim=block_dim)
 
         if device and device.is_cpu:
+            resolved_flags = _resolve_cpu_compiler_flags(
+                self.options["cpu_compiler_flags"], warp.config.cpu_compiler_flags
+            )
+            cpu_target_hash = _get_cpu_target_hash(resolved_flags)
+            if cpu_target_hash:
+                return f"{module_name_short}.cpu{cpu_target_hash}.o"
             return f"{module_name_short}.o"
 
         # For CUDA compilation, we must have an architecture.
@@ -2766,12 +3880,54 @@ class Module:
 
         return output_name
 
-    def _get_meta_name(self) -> str:
+    def _get_meta_name(self, block_dim: int | None = None) -> str:
         """Get the filename to use for the module metadata file.
 
         This is only the filename. It should be used to form a path.
         """
-        return f"{self.get_module_identifier()}.meta"
+        return f"{self.get_module_identifier(block_dim=block_dim)}.meta"
+
+    @staticmethod
+    def _write_meta(output_meta_path: str | os.PathLike, meta: dict) -> None:
+        """Write deterministic module metadata."""
+        with open(output_meta_path, "w") as meta_file:
+            json.dump(meta, meta_file, sort_keys=True)
+
+    def _record_build_failure(self, device, is_cpu: bool, active_block_dim: int, error: Exception) -> None:
+        """Record the error that failed this module's build for a device variant."""
+        if is_cpu:
+            self.failed_builds[(None, active_block_dim)] = error
+        elif device:
+            self.failed_builds[(device.context, active_block_dim)] = error
+
+    @synchronized(_codegen_lock)
+    def _run_codegen(self, options: dict, is_cpu: bool) -> tuple[str, str, dict, list, list]:
+        """Run the Python-side codegen window.
+
+        Returns ``(source, ext, meta, ltoirs, fatbins)``: the emitted C++/CUDA
+        source, its file extension, the metadata dict, and snapshots of the
+        builder's LTO-IR and fatbin collections.
+
+        Held under ``_codegen_lock`` so concurrent ``Module._compile`` callers
+        cannot interleave ``adj.build`` writes and ``codegen()`` reads on a
+        shared ``@wp.func``'s Adjoint state. The expensive NVRTC / NVCC /
+        Clang invocation runs after this returns, so N modules still compile
+        in parallel -- only the cheap codegen window serialises.
+        """
+        builder = ModuleBuilder(
+            self,
+            options,
+            hasher=self.hashers.get(options["block_dim"], None),
+        )
+        if is_cpu:
+            ext = "cpp"
+            source = builder.codegen("cpu")
+        else:
+            ext = "cu"
+            source = builder.codegen("cuda")
+        meta = builder.build_meta()
+        ltoirs, fatbins = builder.get_link_inputs()
+        return source, ext, meta, ltoirs, fatbins
 
     def _compile(
         self,
@@ -2812,6 +3968,36 @@ class Module:
 
         options = options | {"output_arch": output_arch}
 
+        # Reject cluster_dim > 1 when the compile target drops the cluster
+        # attribute (status == "dropped"); see _cluster_dim_target_status.
+        if not is_cpu and output_arch < 90:
+            device_arch = device.arch if device is not None else None
+            if _cluster_dim_target_status(device_arch, output_arch) == "dropped":
+                # Validate the same live unique-kernel set that codegen emits.
+                # self.kernels keeps only the latest kernel per key, so a kernel
+                # redefined with the same key can leave an older *live* clustered
+                # kernel that still generates WP_CLUSTER_DIMS yet would be missed
+                # by self.kernels.values().
+                cluster_hasher = ModuleHasher(self._get_live_kernels(), options)
+                for kernel in cluster_hasher.get_unique_kernels():
+                    cluster_dim = _get_kernel_cluster_dim(kernel)
+                    if cluster_dim > 1:
+                        target = "this ahead-of-time compile" if device is None else device.alias
+                        raise RuntimeError(
+                            f"Kernel {kernel.key!r} requests cluster_dim={cluster_dim}, but {target} is "
+                            f"compiling for sm_{output_arch}, where thread block clusters are unavailable and "
+                            f"the cluster attribute is dropped. Compile for sm_90 or higher (raise "
+                            f"warp.config.ptx_target_arch to >= 90, target a cluster-capable arch, or build "
+                            f"CUBIN for a cluster-capable device) to use clustering, or remove cluster_dim."
+                        )
+
+        # ``options`` is the resolved dict for the active block_dim variant
+        # (set by ``Module.load`` via ``resolve_options(block_dim=...)``). Use
+        # it for every cache-path lookup below so the .meta filename and
+        # module dir line up with the variant being compiled -- not the
+        # module-level default in ``self.options["block_dim"]``.
+        active_block_dim = options["block_dim"]
+
         # Resolve the arch suffix once for both the output filename and the build call
         if not is_cpu:
             init()
@@ -2825,10 +4011,12 @@ class Module:
             arch_suffix = ""
 
         if output_name is None:
-            output_name = self._get_compile_output_name(device, output_arch, arch_suffix, use_ptx)
+            output_name = self._get_compile_output_name(
+                device, output_arch, arch_suffix, use_ptx, block_dim=active_block_dim
+            )
 
         # Resolve output directory early so we can check for cached binaries
-        module_name_short = self.get_module_identifier()
+        module_name_short = self.get_module_identifier(block_dim=active_block_dim)
 
         if output_dir is None:
             output_dir = os.path.join(warp.config.kernel_cache_dir, f"{module_name_short}")
@@ -2839,20 +4027,29 @@ class Module:
         # (forced rebuild when verifying autograd array access)
         if (
             warp.config.cache_kernels
-            and not warp.config.verify_autograd_array_access
+            and not options.get("verify_autograd_array_access", False)
             and os.path.exists(os.path.join(output_dir, output_name))
-            and os.path.exists(os.path.join(output_dir, self._get_meta_name()))
+            and os.path.exists(os.path.join(output_dir, self._get_meta_name(block_dim=active_block_dim)))
         ):
             return False
 
-        # Some of the tile codegen, such as cuFFTDx and cuBLASDx, requires knowledge of the target arch
-        builder = ModuleBuilder(
-            self,
-            options,
-            hasher=self.hashers.get(options["block_dim"], None),
-        )
+        # Python codegen window -- runs serialised under ``_codegen_lock``
+        # inside ``_run_codegen``. Snapshots all builder state needed by
+        # the native compile below, so the native step (the dominant cost)
+        # runs unlocked and parallelises across N modules.
+        #
+        # A kernel that fails here fails the module, exactly as a native
+        # compile error does. The module is the compilation unit, so a
+        # successful build has to mean every kernel in it built; dropping the
+        # failing kernel and continuing would leave the module claiming
+        # kernels its binary does not contain.
+        try:
+            source_str, source_code_ext, meta, ltoir_values, fatbin_values = self._run_codegen(options, is_cpu)
+        except Exception as e:
+            self._record_build_failure(device, is_cpu, active_block_dim, e)
+            raise
 
-        meta_path = os.path.join(output_dir, self._get_meta_name())
+        meta_path = os.path.join(output_dir, self._get_meta_name(block_dim=active_block_dim))
 
         build_dir = os.path.normpath(output_dir) + f"_p{os.getpid()}_t{threading.get_ident()}"
 
@@ -2866,26 +4063,29 @@ class Module:
             opt = 2 if is_cpu else 3
 
         if opt != 3 and not is_cpu and runtime.toolkit_version is not None and runtime.toolkit_version < (12, 9):
-            warp._src.utils.warn(
-                "Optimization level other than 3 has no effect on CUDA versions prior to 12.9.", once=True
-            )
+            log_warning("Optimization level other than 3 has no effect on CUDA versions prior to 12.9.", once=True)
 
-        # build CPU
-        if is_cpu:
-            # build
+        source_code_path = os.path.join(build_dir, f"{module_name_short}.{source_code_ext}")
+        try:
+            with open(source_code_path, "w") as source_file:
+                source_file.write(source_str)
+        except FileNotFoundError as e:
+            # Same reasoning as the native build below: record whichever error the caller
+            # sees, so a module that could not write its source replays that on later launches.
             try:
-                source_code_path = os.path.join(build_dir, f"{module_name_short}.cpp")
+                _check_and_raise_long_path_error(e)
+            except Exception as reported:
+                self._record_build_failure(device, is_cpu, active_block_dim, reported)
+                raise
 
-                # write cpp sources
-                cpp_source = builder.codegen("cpu")
+        output_path = os.path.join(build_dir, output_name)
 
-                with open(source_code_path, "w") as cpp_file:
-                    cpp_file.write(cpp_source)
-
-                output_path = os.path.join(build_dir, output_name)
-
+        try:
+            if is_cpu:
                 # build object code
-                with warp.ScopedTimer("Compile x86", active=warp.config.verbose):
+                with warp.ScopedTimer(
+                    "Compile x86", active=(warp.config.verbose or warp.config.log_level <= warp.LOG_DEBUG)
+                ):
                     warp._src.build.build_cpu(
                         output_path,
                         source_code_path,
@@ -2895,33 +4095,17 @@ class Module:
                         fuse_fp=options["fuse_fp"],
                         extra_flags=options["cpu_compiler_flags"],
                         optimization_level=opt,
+                        verbose=warp.config.verbose or warp.config.log_level <= warp.LOG_DEBUG,
+                        use_precompiled_headers=options["use_precompiled_headers"],
+                        pch_dir=runtime.get_clang_pch_dir() if options["use_precompiled_headers"] else None,
+                        block_dim=options["block_dim"],
+                        enable_tiles_in_stack_memory=options["enable_tiles_in_stack_memory"],
                     )
-
-            except Exception as e:
-                if isinstance(e, FileNotFoundError):
-                    _check_and_raise_long_path_error(e)
-
-                self.failed_builds.add(None)
-
-                raise (e)
-
-        else:
-            # build
-            try:
-                source_code_path = os.path.join(build_dir, f"{module_name_short}.cu")
-
-                # write cuda sources
-                cu_source = builder.codegen("cuda")
-
-                with open(source_code_path, "w") as cu_file:
-                    cu_file.write(cu_source)
-
-                output_path = os.path.join(build_dir, output_name)
-
+            else:
                 # generate PTX or CUBIN
                 with warp.ScopedTimer(
                     f"Compile CUDA (arch={options['output_arch']}{arch_suffix}, mode={mode}, block_dim={options['block_dim']})",
-                    active=warp.config.verbose,
+                    active=(warp.config.verbose or warp.config.log_level <= warp.LOG_DEBUG),
                 ):
                     warp._src.build.build_cuda(
                         source_code_path,
@@ -2934,29 +4118,36 @@ class Module:
                         fuse_fp=options["fuse_fp"],
                         lineinfo=options["lineinfo"],
                         compile_time_trace=options["compile_time_trace"],
-                        ltoirs=builder.ltoirs.values(),
-                        fatbins=builder.fatbins.values(),
+                        ltoirs=ltoir_values,
+                        fatbins=fatbin_values,
                         arch_suffix=arch_suffix,
-                        pch_dir=runtime.get_pch_dir() or build_dir,
+                        pch_dir=runtime.get_nvrtc_pch_dir(),
+                        llvm_cuda=options["llvm_cuda"],
+                        use_precompiled_headers=options["use_precompiled_headers"],
                     )
 
-            except Exception as e:
-                if isinstance(e, FileNotFoundError):
+        except Exception as e:
+            # ``_check_and_raise_long_path_error`` always raises, either ``e`` itself or a
+            # clearer error naming the Windows path limit. Catch whichever it raises so the
+            # module records the error the caller actually sees; letting it escape from here
+            # would leave the failure unrecorded and rebuild the module on every later launch.
+            if isinstance(e, FileNotFoundError):
+                try:
                     _check_and_raise_long_path_error(e)
+                except Exception as reported:
+                    self._record_build_failure(device, is_cpu, active_block_dim, reported)
+                    raise
 
-                if device:
-                    self.failed_builds.add(device.context)
+            self._record_build_failure(device, is_cpu, active_block_dim, e)
 
-                raise (e)
+            raise (e)
 
         # ------------------------------------------------------------
-        # build meta data
+        # write meta data (already produced by ``_run_codegen`` above)
 
-        meta = builder.build_meta()
-        output_meta_path = os.path.join(build_dir, self._get_meta_name())
+        output_meta_path = os.path.join(build_dir, self._get_meta_name(block_dim=active_block_dim))
 
-        with open(output_meta_path, "w") as meta_file:
-            json.dump(meta, meta_file)
+        self._write_meta(output_meta_path, meta)
 
         # -----------------------------------------------------------
         # update cache
@@ -2997,7 +4188,7 @@ class Module:
                 pass
             except Exception as e:
                 # We don't need source_code_path to be copied successfully to proceed, so warn and keep running
-                warp._src.utils.warn(f"Exception when renaming {source_code_path}: {e}")
+                log_warning(f"Exception when renaming {source_code_path}: {e}")
 
             # clean up build_dir used for this process regardless
             shutil.rmtree(build_dir, ignore_errors=True)
@@ -3014,11 +4205,12 @@ class Module:
     ) -> ModuleExec | None:
         device = runtime.get_device(device)
 
-        # update module options if launching with a new block dim
-        if block_dim is not None:
-            self.options["block_dim"] = block_dim
-
-        active_block_dim = self.options["block_dim"]
+        # Resolve the active block_dim without mutating self.options.
+        # Module.options["block_dim"] is the documented per-module default
+        # (settable via wp.set_module_options); per-load variants flow
+        # through active_block_dim and are stored on ModuleExec, so a CPU
+        # launch's block_dim=1 override cannot retarget later CUDA preloads.
+        active_block_dim = block_dim if block_dim is not None else self.options["block_dim"]
 
         # check if executable module is already loaded and not stale
         exec = self.execs.get((device.context, active_block_dim))
@@ -3027,14 +4219,16 @@ class Module:
             if self.options["strip_hash"] or (exec.module_hash == current_hash):
                 return exec
             # else: Hash mismatch means module changed, need to recompile
-            if warp.config.verbose:
+            if warp.config.verbose or warp.config.log_level <= warp.LOG_DEBUG:
                 old_str = exec.module_hash.hex()[:8] if exec.module_hash else "None"
                 new_str = current_hash.hex()[:8] if current_hash else "None"
-                print(f"[Module.load] Module hash changed, recompiling: {self.name} ({old_str} -> {new_str})")
+                log_debug(f"[Module.load] Module hash changed, recompiling: {self.name} ({old_str} -> {new_str})")
 
-        # quietly avoid repeated build attempts to reduce error spew
-        if device.context in self.failed_builds:
-            return None
+        # A module that failed to build reports that failure for every kernel in it,
+        # until mark_modified() clears the record and lets the module build again.
+        build_error = self.failed_builds.get((device.context, active_block_dim))
+        if build_error is not None:
+            _raise_recorded_build_error(build_error)
 
         module_hash = self.get_module_hash(active_block_dim)
         options = self.resolved_options[active_block_dim]
@@ -3047,14 +4241,21 @@ class Module:
             if self.options["strip_hash"] is False
             else f"Module {self.name} load on device '{device}'"
         )
+        module_load_diagnostics = (
+            f"device='{device}', block_dim={active_block_dim}, module_hash={module_hash.hex()[:7]}"
+        )
 
-        if warp.config.verbose:
+        if warp.config.verbose or warp.config.log_level <= warp.LOG_DEBUG:
             module_load_timer_name += f" (block_dim={active_block_dim})"
 
-        with warp.ScopedTimer(module_load_timer_name, active=not warp.config.quiet) as module_load_timer:
+        with warp.ScopedTimer(
+            module_load_timer_name,
+            active=not warp.config.quiet and warp.config.log_level <= warp.LOG_INFO,
+        ) as module_load_timer:
             # -----------------------------------------------------------
             # Determine binary path and build if necessary
 
+            compiled = False
             if binary_path:
                 # We will never re-codegen or re-compile in this situation
                 # The expected files must already exist
@@ -3071,11 +4272,11 @@ class Module:
                 else:
                     module_load_timer.extra_msg = " (cached)"
             else:
-                output_name = self._get_compile_output_name(device)
+                output_name = self._get_compile_output_name(device, block_dim=active_block_dim)
                 output_arch = self._get_compile_arch(device)
 
                 module_dir = os.path.join(warp.config.kernel_cache_dir, module_name_short)
-                meta_path = os.path.join(module_dir, self._get_meta_name())
+                meta_path = os.path.join(module_dir, self._get_meta_name(block_dim=active_block_dim))
                 binary_path = os.path.join(module_dir, output_name)
 
                 try:
@@ -3085,6 +4286,8 @@ class Module:
                     raise e
 
                 module_load_timer.extra_msg = " (compiled)" if compiled else " (cached)"
+
+            det_launch_meta_map = self._snapshot_deterministic_metadata(active_block_dim, options, rebuild=not compiled)
 
             # -----------------------------------------------------------
             # Load CPU or CUDA binary
@@ -3099,18 +4302,30 @@ class Module:
                 # LLVM modules are identified using strings, so we need to ensure uniqueness
                 id = self.increment_id()
                 module_handle = f"wp_{self.name}_{id}"
-                runtime.llvm.wp_load_obj(binary_path.encode("utf-8"), module_handle.encode("utf-8"))
-                module_exec = ModuleExec(module_handle, module_hash, device, meta)
+                if (
+                    runtime.llvm.wp_load_obj(
+                        binary_path.encode("utf-8"),
+                        module_handle.encode("utf-8"),
+                        warp.config.legacy_cpu_linker,
+                    )
+                    != 0
+                ):
+                    raise Exception(f"Failed to load CPU module '{self.name}' ({module_load_diagnostics})")
+                module_exec = ModuleExec(
+                    module_handle, module_hash, device, meta, active_block_dim, output_arch, det_launch_meta_map
+                )
                 self.execs[(None, active_block_dim)] = module_exec
 
             elif device.is_cuda:
                 cuda_module = warp._src.build.load_cuda(binary_path, device)
                 if cuda_module is not None:
-                    module_exec = ModuleExec(cuda_module, module_hash, device, meta)
+                    module_exec = ModuleExec(
+                        cuda_module, module_hash, device, meta, active_block_dim, output_arch, det_launch_meta_map
+                    )
                     self.execs[(device.context, active_block_dim)] = module_exec
                 else:
                     module_load_timer.extra_msg = " (error)"
-                    raise Exception(f"Failed to load CUDA module '{self.name}'")
+                    raise Exception(f"Failed to load CUDA module '{self.name}' ({module_load_diagnostics})")
 
         return module_exec
 
@@ -3121,21 +4336,33 @@ class Module:
         # clear loaded modules
         self.execs = {}
 
+    def _set_strip_hash(self, value: bool) -> None:
+        if self.options["strip_hash"] == value:
+            return
+
+        # Loaded kernel symbols depend on this option, so discard stale executables.
+        self.options["strip_hash"] = value
+        for kernel in self._get_live_kernels():
+            kernel._mangled_name = None
+            for overload in kernel.overloads.values():
+                overload._mangled_name = None
+        self.unload()
+
     def mark_modified(self):
         # clear hash data
         self.hashers = {}
         self.resolved_options = {}
 
         # clear build failures
-        self.failed_builds = set()
+        self.failed_builds = {}
 
     # lookup kernel entry points based on name, called after compilation / module load
     def get_kernel_hooks(self, kernel, device: Device) -> KernelHooks:
         module_exec = self.execs.get((device.context, self.options["block_dim"]))
         if module_exec is not None:
-            if warp.config.verbose:
+            if warp.config.verbose or warp.config.log_level <= warp.LOG_DEBUG:
                 kernel_hash_str = kernel.hash.hex()[:8] if kernel.hash else "None"
-                print(f"[Module.get_kernel_hooks] Looking up kernel: {kernel.key} (hash: {kernel_hash_str})")
+                log_debug(f"[Module.get_kernel_hooks] Looking up kernel: {kernel.key} (hash: {kernel_hash_str})")
             return module_exec.get_kernel_hooks(kernel)
         else:
             raise RuntimeError(f"Module is not loaded on device {device}")
@@ -3145,83 +4372,286 @@ class Module:
 # execution context
 
 
-class CpuDefaultAllocator:
-    def __init__(self, device):
-        assert device.is_cpu
-        self.deleter = self.free
+@runtime_checkable
+class Allocator(Protocol):
+    """Protocol for custom memory allocators.
 
-    def alloc(self, size_in_bytes):
-        ptr = runtime.core.wp_alloc_host(size_in_bytes)
+    Any object with ``allocate`` and ``deallocate`` methods matching
+    these signatures can be used as a Warp allocator. Allocators with a fixed
+    allocation memory class may expose a ``memory_kind`` attribute.
+    """
+
+    def allocate(self, size_in_bytes: int) -> int:
+        """Allocate memory and return a device pointer as an ``int``."""
+        ...
+
+    def deallocate(self, ptr: int, size_in_bytes: int) -> None:
+        """Free previously allocated memory."""
+        ...
+
+
+class _ArrayAccessStatus(enum.Enum):
+    ACCESSIBLE = enum.auto()
+    INACCESSIBLE = enum.auto()
+    UNKNOWN = enum.auto()
+
+
+class MemoryKind(enum.IntEnum):
+    """Observed memory kind backing a Warp array.
+
+    This describes the memory class reported by Warp and CUDA pointer
+    attributes. It does not describe current physical residency, migration
+    state, synchronization state, or whether a specific device can access the
+    array. Use :func:`can_access` for access checks.
+    """
+
+    # Values must match wp_memory_kind in warp/native/warp.h.
+    UNKNOWN = 0
+    """Memory kind that Warp cannot classify."""
+
+    HOST = 1
+    """Default host memory."""
+
+    PINNED = 2
+    """Pinned or CUDA-registered host memory."""
+
+    CUDA_DEVICE = 3
+    """CUDA device memory that is not classified as managed or mempool memory."""
+
+    CUDA_MEMPOOL = 4
+    """CUDA memory-pool allocation."""
+
+    CUDA_MANAGED = 5
+    """CUDA managed-memory allocation."""
+
+
+_LAUNCH_ARRAY_ACCESS_WARNING_CACHE_SIZE = 1024
+_launch_array_access_warnings_seen: collections.OrderedDict[tuple[str, str, str, str], None] = collections.OrderedDict()
+
+
+def _validate_allocator(allocator):
+    if allocator is None:
+        return
+    # Protocol isinstance only checks attribute presence, not that they are callable —
+    # an object with allocate=None or allocate=42 would otherwise pass and fail later
+    # in array.__del__ where exceptions are swallowed.
+    if (
+        not isinstance(allocator, Allocator)
+        or not callable(getattr(allocator, "allocate", None))
+        or not callable(getattr(allocator, "deallocate", None))
+    ):
+        raise TypeError(
+            f"allocator must implement the Allocator protocol "
+            f"(allocate(size_in_bytes) -> int, deallocate(ptr, size_in_bytes) -> None), "
+            f"got {type(allocator)!r}"
+        )
+
+
+def _capture_alloc_tag():
+    """Walk the Python stack to find the first frame outside the ``warp`` package.
+
+    Returns a compact string like ``"array[vec3f, 1000] : example.py:3 : my_func()"``.
+
+    Uses ``sys._getframe()`` instead of ``inspect.stack()`` to avoid the
+    overhead of reading source files and constructing ``FrameInfo`` objects.
+    """
+    import sys  # noqa: PLC0415
+
+    frame = None
+    try:
+        frame = sys._getframe(1)
+    except ValueError:
+        return "(python)"
+
+    array_info = ""
+    while frame is not None:
+        co = frame.f_code
+        if not array_info and co.co_name == "__init__" and warp._src.types.is_array(frame.f_locals.get("self")):
+            shape = frame.f_locals.get("shape")
+            dtype = frame.f_locals.get("dtype")
+            if dtype is not None:
+                dtype_str = warp._src.types.type_repr(dtype)
+                if shape is not None:
+                    shape_list = list(shape) if hasattr(shape, "__iter__") else [shape]
+                    if len(shape_list) == 1:
+                        array_info = f"array[{dtype_str}, {shape_list[0]}]"
+                    else:
+                        array_info = f"array[{dtype_str}, {tuple(shape_list)}]"
+                else:
+                    array_info = f"array[{dtype_str}]"
+
+        package = (frame.f_globals.get("__package__") or "").split(".")
+        if package[0] != "warp" or (len(package) > 1 and package[1] == "examples"):
+            parts = []
+            if array_info:
+                parts.append(array_info)
+            parts.append(f"{os.path.basename(co.co_filename)}:{frame.f_lineno}")
+            parts.append(f"{co.co_name}()")
+            return " : ".join(parts)
+
+        frame = frame.f_back
+
+    return "(python)"
+
+
+def _set_alloc_tag_if_tracking(ptr):
+    """Associate a Python call-site tag with a tracked allocation identified by pointer."""
+    if runtime.core.wp_alloc_tracker_is_enabled() and ptr:
+        try:
+            runtime.core.wp_alloc_tracker_set_tag(ptr, _capture_alloc_tag().encode())
+        except Exception:
+            pass
+
+
+class CpuDefaultAllocator:
+    deallocate_requires_context_guard = False
+    memory_kind = MemoryKind.HOST
+
+    def __init__(self, device):
+        if not device.is_cpu:
+            raise ValueError(f"CpuDefaultAllocator requires a CPU device, got '{device}'")
+
+    def allocate(self, size_in_bytes):
+        ptr = runtime.core.wp_alloc_host(size_in_bytes, None)
         if not ptr:
             raise RuntimeError(f"Failed to allocate {size_in_bytes} bytes on device 'cpu'")
+        _set_alloc_tag_if_tracking(ptr)
         return ptr
 
-    def free(self, ptr, size_in_bytes):
+    def deallocate(self, ptr, size_in_bytes):
         runtime.core.wp_free_host(ptr)
 
 
 class CpuPinnedAllocator:
-    def __init__(self, device):
-        assert device.is_cpu
-        self.deleter = self.free
+    deallocate_requires_context_guard = False
+    memory_kind = MemoryKind.PINNED
 
-    def alloc(self, size_in_bytes):
-        ptr = runtime.core.wp_alloc_pinned(size_in_bytes)
+    def __init__(self, device):
+        if not device.is_cpu:
+            raise ValueError(f"CpuPinnedAllocator requires a CPU device, got '{device}'")
+        self.device = device
+
+    def allocate(self, size_in_bytes):
+        ptr = runtime.core.wp_alloc_pinned(size_in_bytes, None)
         if not ptr:
             raise RuntimeError(f"Failed to allocate {size_in_bytes} bytes on device '{self.device}'")
+        _set_alloc_tag_if_tracking(ptr)
         return ptr
 
-    def free(self, ptr, size_in_bytes):
+    def deallocate(self, ptr, size_in_bytes):
         runtime.core.wp_free_pinned(ptr)
 
 
 class CudaDefaultAllocator:
-    def __init__(self, device):
-        assert device.is_cuda
-        self.device = device
-        self.deleter = self.free
+    deallocate_requires_context_guard = True
+    memory_kind = MemoryKind.CUDA_DEVICE
 
-    def alloc(self, size_in_bytes):
-        ptr = runtime.core.wp_alloc_device_default(self.device.context, size_in_bytes)
+    def __init__(self, device):
+        if not device.is_cuda:
+            raise ValueError(f"CudaDefaultAllocator requires a CUDA device, got '{device}'")
+        self.device = device
+
+    def allocate(self, size_in_bytes):
+        ptr = runtime.core.wp_alloc_device_default(self.device.context, size_in_bytes, None)
         # If the allocation fails, check if graph capture is active to raise an informative error.
         # We delay the capture check to avoid overhead.
         if not ptr:
             reason = ""
             if self.device.is_capturing:
-                if not self.device.is_mempool_supported:
+                if not _is_graph_capture_allocation_supported(self.device):
                     reason = (
                         ":  "
                         f"Failed to allocate memory during graph capture because memory pools are not supported "
                         f"on device '{self.device}'.  Try pre-allocating memory before capture begins."
                     )
-                elif not self.device.is_mempool_enabled:
+                elif not _is_graph_capture_allocation_enabled(self.device):
                     reason = (
                         ":  "
                         f"Failed to allocate memory during graph capture because memory pools are not enabled "
                         f"on device '{self.device}'.  Try calling wp.set_mempool_enabled('{self.device}', True) before capture begins."
                     )
             raise RuntimeError(f"Failed to allocate {size_in_bytes} bytes on device '{self.device}'{reason}")
+        _set_alloc_tag_if_tracking(ptr)
         return ptr
 
-    def free(self, ptr, size_in_bytes):
+    def deallocate(self, ptr, size_in_bytes):
         runtime.core.wp_free_device_default(self.device.context, ptr)
 
 
 class CudaMempoolAllocator:
-    def __init__(self, device):
-        assert device.is_cuda
-        assert device.is_mempool_supported
-        self.device = device
-        self.deleter = self.free
+    deallocate_requires_context_guard = True
+    memory_kind = MemoryKind.CUDA_MEMPOOL
 
-    def alloc(self, size_in_bytes):
-        ptr = runtime.core.wp_alloc_device_async(self.device.context, size_in_bytes)
+    def __init__(self, device):
+        if not device.is_cuda:
+            raise ValueError(f"CudaMempoolAllocator requires a CUDA device, got '{device}'")
+        if not device.is_mempool_supported:
+            raise RuntimeError(f"CudaMempoolAllocator requires memory pool support on CUDA device '{device}'")
+        self.device = device
+
+    def allocate(self, size_in_bytes):
+        ptr = runtime.core.wp_alloc_device_async(self.device.context, size_in_bytes, WP_CURRENT_STREAM, None)
         if not ptr:
             raise RuntimeError(f"Failed to allocate {size_in_bytes} bytes on device '{self.device}'")
+        _set_alloc_tag_if_tracking(ptr)
         return ptr
 
-    def free(self, ptr, size_in_bytes):
-        runtime.core.wp_free_device_async(self.device.context, ptr)
+    def deallocate(self, ptr, size_in_bytes):
+        runtime.core.wp_free_device_async(self.device.context, ptr, None)
+
+
+class CudaManagedAllocator:
+    """Allocator that creates CUDA managed-memory arrays.
+
+    The allocator object is not bound to one CUDA device and can be reused
+    across devices. Each allocation still happens under a specific CUDA context,
+    and that context's device must support CUDA managed memory. Warp pushes the
+    target CUDA context before invoking ``allocate()``. Direct calls to
+    ``allocate()`` require an active CUDA context.
+
+    Managed allocation uses ``cudaMallocManaged()``. Allocate managed arrays
+    before CUDA graph capture begins and reuse the existing arrays inside
+    captured work for maximum CUDA compatibility.
+    """
+
+    deallocate_requires_context_guard = False
+    memory_kind = MemoryKind.CUDA_MANAGED
+
+    def allocate(self, size_in_bytes):
+        init()
+
+        context = runtime.core.wp_cuda_context_get_current()
+        if not context:
+            raise RuntimeError("CudaManagedAllocator.allocate() requires an active CUDA context")
+
+        device = runtime.get_current_cuda_device()
+        if not device.is_cuda:
+            raise RuntimeError("CudaManagedAllocator requires a current CUDA device")
+        if not device.is_managed_memory_supported:
+            raise RuntimeError(f"CudaManagedAllocator requires CUDA managed memory support on device '{device}'")
+
+        ptr = runtime.core.wp_alloc_device_managed(context, size_in_bytes, None)
+        if not ptr:
+            reason = ""
+            native_error = runtime.get_error_string()
+            if native_error:
+                reason = f": {native_error}"
+            raise RuntimeError(
+                f"Failed to allocate {size_in_bytes} bytes with CudaManagedAllocator on device '{device}'{reason}"
+            )
+
+        _set_alloc_tag_if_tracking(ptr)
+        return ptr
+
+    def deallocate(self, ptr, size_in_bytes):
+        init()
+
+        if not ptr:
+            return
+
+        # cudaFree() is valid for cudaMallocManaged() allocations, so managed
+        # deallocation can use the same native path as default CUDA allocations.
+        runtime.core.wp_free_device_default(None, ptr)
 
 
 class ContextGuard:
@@ -3333,7 +4763,7 @@ class Event:
             )
 
             if ipc_handle_buffer.raw == bytes(64):
-                warp._src.utils.warn("IPC event handle appears to be invalid. Was interprocess=True used?")
+                log_warning("IPC event handle appears to be invalid. Was interprocess=True used?")
 
             return ipc_handle_buffer.raw
 
@@ -3415,12 +4845,14 @@ class Stream:
         # we pass cuda_stream through kwargs because cuda_stream=None is actually a valid value (CUDA default stream)
         if "cuda_stream" in kwargs:
             self.cuda_stream = kwargs["cuda_stream"]
+            self._is_blocking = None
             device.runtime.core.wp_cuda_stream_register(device.context, self.cuda_stream)
         else:
             if not isinstance(priority, int):
                 raise TypeError("Stream priority must be an integer.")
             clamped_priority = max(-1, min(priority, 0))  # Only support two priority levels
             self.cuda_stream = device.runtime.core.wp_cuda_stream_create(device.context, clamped_priority)
+            self._is_blocking = True
 
             if not self.cuda_stream:
                 raise RuntimeError(f"Failed to create stream on device {device}")
@@ -3438,6 +4870,10 @@ class Stream:
         except (TypeError, AttributeError):
             # Suppress TypeError and AttributeError when callables become None during shutdown
             pass
+
+    def __cuda_stream__(self):
+        # CUDA Stream Protocol: https://nvidia.github.io/cuda-python/cuda-core/latest/interoperability.html#cuda-stream-protocol
+        return (0, int(self.cuda_stream) if self.cuda_stream else 0)
 
     @property
     def cached_event(self) -> Event:
@@ -3523,6 +4959,16 @@ class Stream:
         return bool(runtime.core.wp_cuda_stream_is_capturing(self.cuda_stream))
 
     @property
+    def is_blocking(self) -> bool:
+        """A boolean indicating whether the stream is blocking or non-blocking.
+
+        See :ref:`nonblocking_streams` for more information.
+        """
+        if self._is_blocking is None:
+            self._is_blocking = bool(runtime.core.wp_cuda_stream_is_blocking(self.cuda_stream))
+        return self._is_blocking
+
+    @property
     def priority(self) -> int:
         """An integer representing the priority of the stream."""
         return runtime.core.wp_cuda_stream_get_priority(self.cuda_stream)
@@ -3539,10 +4985,27 @@ class Device:
             ``0`` for CPU devices.
         sm_count (int): The number of streaming multiprocessors on the CUDA device.
             ``0`` for CPU devices.
-        max_shared_memory_per_block (int): The maximum shared memory available per block
-            in bytes (opt-in maximum via ``cuFuncSetAttribute``). ``0`` for CPU devices.
+        max_shared_memory_per_block (int): The device's opt-in maximum shared memory per block
+            in bytes (via ``cuFuncSetAttribute``). A kernel's usable dynamic shared memory is
+            lower than this by the static shared memory the kernel reserves per block, which
+            grows with ``block_dim``. See :ref:`tile_shared_memory_budget` for how to size tiles
+            against it. ``0`` for CPU devices.
         is_uva (bool): Indicates whether the device supports unified addressing.
             ``False`` for CPU devices.
+        is_cpu_memory_access_from_gpu_supported (bool): Indicates whether GPU kernels on this device can directly
+            access CPU memory. ``False`` for CPU devices.
+        is_gpu_memory_access_from_cpu_supported (bool): Indicates whether CPU code can directly access CUDA managed
+            memory physically resident on this device without migration. This does not imply that Warp arrays
+            allocated on CUDA devices are CPU-accessible: Warp's built-in CUDA allocators do not create CUDA
+            managed-memory allocations. ``False`` for CPU devices.
+        is_cpu_gpu_atomic_supported (bool): Indicates whether the CUDA device reports native CPU/GPU atomic
+            hardware capability. This is not a guarantee that Warp ``wp.atomic_*`` operations can be used
+            concurrently from CPU and GPU kernels; current CPU-side Warp atomics are not hardware atomics.
+            ``False`` for CPU devices.
+        is_managed_memory_supported (bool): Indicates whether the CUDA device supports managed-memory allocations.
+            ``False`` for CPU devices.
+        is_concurrent_managed_access_supported (bool): Indicates whether the CUDA device supports concurrent managed
+            memory access. ``False`` for CPU devices.
         is_cubin_supported (bool): Indicates whether Warp's version of NVRTC can directly
             generate CUDA binary files (cubin) for this device's architecture. ``False`` for CPU devices.
         is_mempool_supported (bool): Indicates whether the device supports using the ``cuMemAllocAsync`` and
@@ -3589,6 +5052,11 @@ class Device:
             self.sm_count = 0
             self.max_shared_memory_per_block = 0
             self.is_uva = False
+            self.is_cpu_memory_access_from_gpu_supported = False
+            self.is_gpu_memory_access_from_cpu_supported = False
+            self.is_cpu_gpu_atomic_supported = False
+            self.is_managed_memory_supported = False
+            self.is_concurrent_managed_access_supported = False
             self.is_mempool_supported = False
             self.is_mempool_enabled = False
             self.is_ipc_supported = False  # TODO: Support IPC for CPU arrays
@@ -3610,6 +5078,17 @@ class Device:
             self.sm_count = runtime.core.wp_cuda_device_get_sm_count(ordinal)
             self.max_shared_memory_per_block = runtime.core.wp_cuda_device_get_max_shared_memory(ordinal)
             self.is_uva = runtime.core.wp_cuda_device_is_uva(ordinal) > 0
+            self.is_cpu_memory_access_from_gpu_supported = (
+                runtime.core.wp_cuda_device_get_pageable_memory_access(ordinal) > 0
+            )
+            self.is_gpu_memory_access_from_cpu_supported = (
+                runtime.core.wp_cuda_device_get_direct_managed_mem_access_from_host(ordinal) > 0
+            )
+            self.is_cpu_gpu_atomic_supported = runtime.core.wp_cuda_device_get_host_native_atomic_supported(ordinal) > 0
+            self.is_managed_memory_supported = runtime.core.wp_cuda_device_get_managed_memory_supported(ordinal) > 0
+            self.is_concurrent_managed_access_supported = (
+                runtime.core.wp_cuda_device_get_concurrent_managed_access_supported(ordinal) > 0
+            )
             self.is_mempool_supported = runtime.core.wp_cuda_device_is_mempool_supported(ordinal) > 0
             if platform.system() == "Linux":
                 # Use None when IPC support cannot be determined
@@ -3647,6 +5126,8 @@ class Device:
             else:
                 self.current_allocator = self.default_allocator
 
+            self._custom_allocator = None
+
             # check whether our NVRTC can generate CUBINs for this architecture
             self.is_cubin_supported = self.arch in runtime.nvrtc_supported_archs
 
@@ -3655,7 +5136,10 @@ class Device:
                 self._init_streams()
 
             # TODO: add more device-specific dispatch functions
-            self.memset = lambda ptr, value, size: runtime.core.wp_memset_device(self.context, ptr, value, size)
+            # Pass 0xFFFFFFFFFFFFFFFF (WP_CURRENT_STREAM sentinel) so C++ uses the context's current stream.
+            self.memset = lambda ptr, value, size: runtime.core.wp_memset_device(
+                self.context, ptr, value, size, ctypes.c_void_p(0xFFFFFFFFFFFFFFFF)
+            )
             self.memtile = lambda ptr, src, srcsize, reps: runtime.core.wp_memtile_device(
                 self.context, ptr, src, srcsize, reps
             )
@@ -3666,11 +5150,18 @@ class Device:
     def get_allocator(self, pinned: bool = False):
         """Get the memory allocator for this device.
 
+        For CUDA devices, returns the custom allocator if one has been set via
+        :func:`set_device_allocator` or :func:`set_cuda_allocator`, otherwise
+        returns the device's current built-in allocator.
+
         Args:
             pinned: If ``True``, an allocator for pinned memory will be
-              returned. Only applicable when this device is a CPU device.
+              returned. Only applicable to CPU devices; ignored on CUDA
+              devices.
         """
         if self.is_cuda:
+            if self._custom_allocator is not None:
+                return self._custom_allocator
             return self.current_allocator
         else:
             if pinned:
@@ -3698,15 +5189,24 @@ class Device:
 
     @property
     def is_capturing(self) -> bool:
-        """A boolean indicating whether this device's default stream is currently capturing a graph."""
+        """A boolean indicating whether this device is currently capturing a graph.
+
+        For CUDA devices this reflects CUDA stream capture; for the CPU device it reflects
+        an active CPU graph capture (which uses APIC recording, not a CUDA stream).
+        """
         if self.is_cuda and self.stream is not None:
             # There is no CUDA API to check if graph capture was started on a device, so we
             # can't tell if a capture was started by external code on a different stream.
             # The best we can do is check whether a graph capture was started by Warp on this
             # device and whether the current stream is capturing.
             return self.captures or self.stream.is_capturing
-        else:
-            return False
+        # CPU device: APIC graph capture does not use a CUDA stream. Reflect the active APIC
+        # recording state so is_capturing is consistent with Warp's internal capture detection
+        # (runtime._apic_capture) and capture-safe code paths that branch on is_capturing
+        # behave identically on CPU and CUDA. Match the capture's target device so a CUDA
+        # capture (e.g. a deferred one, which also sets the global runtime._apic_capture) does
+        # not make the CPU device report as capturing.
+        return _get_apic_capture_for_device(self) is not None
 
     @property
     def context(self):
@@ -3794,9 +5294,9 @@ class Device:
 
                 return psutil.virtual_memory().total
             except ModuleNotFoundError:
-                warp.utils.warn(
+                log_warning(
                     "Please install the 'psutil' package to query CPU memory information.",
-                    UserWarning,
+                    category=UserWarning,
                     stacklevel=2,
                     once=True,
                 )
@@ -3819,9 +5319,9 @@ class Device:
 
                 return psutil.virtual_memory().free
             except ModuleNotFoundError:
-                warp.utils.warn(
+                log_warning(
                     "Please install the 'psutil' package to query CPU memory information.",
-                    UserWarning,
+                    category=UserWarning,
                     stacklevel=2,
                     once=True,
                 )
@@ -3851,16 +5351,36 @@ class Device:
             self.runtime.core.wp_cuda_context_set_current(self.context)
 
     def can_access(self, other):
+        """Return whether this device can access the current built-in allocator for another device.
+
+        This is a coarse device-level query. It does not inspect a specific allocation, so it does not answer
+        whether an existing array can be accessed. Use :func:`warp.can_access` when memory-kind-specific Warp array
+        logic is needed, such as for pinned CPU arrays or CUDA memory-pool allocations.
+        """
+
         # TODO: this function should be redesigned in terms of (device, resource).
         # - a device can access any resource on the same device
-        # - a CUDA device can access pinned memory on the host
-        # - a CUDA device can access regular allocations on a peer device if peer access is enabled
-        # - a CUDA device can access mempool allocations on a peer device if mempool access is enabled
+        # - a CUDA device can access CPU memory when the device supports it
+        # - a CUDA device can access another CUDA device's current built-in allocator when its
+        #   corresponding access mode is enabled
         other = self.runtime.get_device(other)
+
         if self.context == other.context:
             return True
-        else:
+
+        if self.is_cuda and other.is_cpu:
+            return self.is_cpu_memory_access_from_gpu_supported
+
+        if self.is_cpu and other.is_cuda:
+            # Warp's built-in CUDA allocators do not create managed-memory allocations.
             return False
+
+        if self.is_cuda and other.is_cuda:
+            if other.is_mempool_enabled:
+                return is_mempool_access_enabled(other, self)
+            return is_peer_access_enabled(other, self)
+
+        return False
 
     def get_cuda_output_format(self, preferred_cuda_output: str | None = None) -> str | None:
         """Determine the CUDA output format to use for this device.
@@ -4018,15 +5538,72 @@ DeviceLike = Device | str | None
 
 
 class Graph:
-    def __init__(self, device: Device, capture_id: int):
+    """A handle to a captured graph of Warp operations.
+
+    Instances are returned by :func:`wp.capture_end` (after recording with
+    :func:`wp.capture_begin` or via :class:`wp.ScopedCapture`) or by
+    :func:`wp.capture_load` (after deserializing a ``.wrp`` file written by
+    :func:`wp.capture_save`). Use :func:`wp.capture_launch` to replay either
+    kind.
+
+    Graphs returned by :func:`wp.capture_load` additionally expose parameter
+    binding through :meth:`set_param`, :meth:`get_param`, and
+    :meth:`get_param_ptr`. These methods raise :class:`RuntimeError` on graphs
+    obtained from :func:`wp.capture_end`. Use :attr:`is_loaded` to distinguish
+    the two cases at runtime.
+    """
+
+    def __init__(self, device: Device, capture_id: int = 0):
         self.device = device
         self.capture_id = capture_id
         self.module_execs: set[ModuleExec] = set()
+        self._deterministic_buffer_refs: list[Any] = []
         self.graph_exec: ctypes.c_void_p | None = None
         self.graph: ctypes.c_void_p | None = None
 
+        # APIC recording state
+        self.apic: bool = False  # Whether APIC serialization is allowed
+        self.apic_state: ctypes.c_void_p | None = None  # C++ APICState*
+        self._apic_capture = None  # APICapture instance
+        self._apic_recording_suspended: bool = False
+
+        # APIC loaded graph (from .wrp file)
+        self._native_graph: ctypes.c_void_p | None = None  # APICGraph*
+        self._params: dict = {}  # name -> {"size": int}
+
     def __del__(self):
-        if not hasattr(self, "graph") or not hasattr(self, "device") or not self.graph:
+        try:
+            # Clean up APIC capture state
+            if hasattr(self, "_apic_capture") and self._apic_capture is not None:
+                self._apic_capture.destroy()
+        except (TypeError, AttributeError):
+            pass
+
+        if not hasattr(self, "device"):
+            return
+
+        try:
+            # Unload LLVM modules loaded for CPU APIC graphs
+            if hasattr(self, "_llvm_handles") and self._llvm_handles and runtime.llvm is not None:
+                for h in self._llvm_handles:
+                    runtime.llvm.wp_unload_obj(h.encode("utf-8"))
+        except (TypeError, AttributeError):
+            pass
+
+        try:
+            # Clean up APIC loaded graph
+            if hasattr(self, "_native_graph") and self._native_graph is not None:
+                with self.device.context_guard:
+                    runtime.core.wp_apic_destroy_graph(self._native_graph)
+        except (TypeError, AttributeError):
+            pass
+
+        # For loaded APIC graphs, the C++ APICGraph owns the CUDA graph.
+        # Don't double-free it here.
+        if hasattr(self, "_native_graph") and self._native_graph is not None:
+            return
+
+        if not hasattr(self, "graph") or not self.graph:
             return
 
         try:
@@ -4040,18 +5617,172 @@ class Graph:
             pass
 
     # retain executable CUDA modules used by this graph, which prevents them from being unloaded
-    def retain_module_exec(self, module_exec: ModuleExec):
+    def _retain_module_exec(self, module_exec: ModuleExec):
         self.module_execs.add(module_exec)
+
+    def _validate_param_array(self, name: str, arr) -> None:
+        if not warp._src.types.is_array(arr):
+            raise TypeError(f"Expected a Warp array for parameter '{name}', got {type(arr).__name__}")
+        if arr.device != self.device:
+            raise ValueError(
+                f"Array device mismatch for parameter '{name}': graph is on {self.device}, array is on {arr.device}"
+            )
+
+    def set_param(self, name: str, arr) -> None:
+        """Copy array data into a named parameter region of a loaded graph.
+
+        Args:
+            name: The parameter name as registered in :func:`wp.capture_save`
+                (via its ``inputs`` or ``outputs`` argument).
+            arr: A Warp :class:`array` on the same device as the graph. The
+                array's underlying memory is copied into the parameter region.
+
+        Raises:
+            RuntimeError: If this graph was not loaded from a ``.wrp`` file
+                (use :attr:`is_loaded` to check), or if the runtime fails to
+                copy the data (including when ``arr``'s capacity does not match
+                the registered parameter size).
+            TypeError: If ``arr`` is not a Warp array.
+            ValueError: If ``arr`` is on a different device than the graph.
+
+        Example:
+            Load a graph and update an input parameter before each replay::
+
+                graph = wp.capture_load("simulation", device="cuda")
+                new_positions = wp.array(data, dtype=wp.vec3, device="cuda")
+
+                graph.set_param("positions", new_positions)
+                wp.capture_launch(graph)
+        """
+        if self._native_graph is None:
+            raise RuntimeError("set_param() is only supported on loaded APIC graphs")
+        self._validate_param_array(name, arr)
+        result = runtime.core.wp_apic_set_param(
+            self._native_graph,
+            name.encode("utf-8"),
+            ctypes.c_void_p(arr.ptr),
+            arr.capacity,
+        )
+        if not result:
+            raise RuntimeError(f"Failed to set parameter '{name}': {runtime.get_error_string()}")
+
+    def get_param(self, name: str, arr) -> None:
+        """Copy data from a named parameter region of a loaded graph into an array.
+
+        Args:
+            name: The parameter name as registered in :func:`wp.capture_save`
+                (via its ``inputs`` or ``outputs`` argument).
+            arr: A Warp :class:`array` on the same device as the graph. The
+                parameter region is copied into the array's underlying memory.
+
+        Raises:
+            RuntimeError: If this graph was not loaded from a ``.wrp`` file
+                (use :attr:`is_loaded` to check), or if the runtime fails to
+                copy the data (including when ``arr``'s capacity does not match
+                the registered parameter size).
+            TypeError: If ``arr`` is not a Warp array.
+            ValueError: If ``arr`` is on a different device than the graph.
+
+        Example:
+            Read an output parameter back after a replay::
+
+                output = wp.empty(N, dtype=wp.vec3, device="cuda")
+                wp.capture_launch(graph)
+                graph.get_param("results", output)
+        """
+        if self._native_graph is None:
+            raise RuntimeError("get_param() is only supported on loaded APIC graphs")
+        self._validate_param_array(name, arr)
+        result = runtime.core.wp_apic_get_param(
+            self._native_graph,
+            name.encode("utf-8"),
+            ctypes.c_void_p(arr.ptr),
+            arr.capacity,
+        )
+        if not result:
+            raise RuntimeError(f"Failed to get parameter '{name}': {runtime.get_error_string()}")
+
+    def get_param_ptr(self, name: str):
+        """Return the address of a named parameter region in a loaded graph.
+
+        The returned address is a host pointer for a CPU graph and a device
+        pointer for a CUDA graph. It is owned by the graph and remains valid
+        until the graph is destroyed. This is useful for zero-copy interop with
+        other libraries or for implementing custom replay loops in C++ via the
+        ``wp_apic_*`` C API.
+
+        Args:
+            name: The parameter name registered when the graph was saved.
+
+        Returns:
+            The address (as an integer) of the parameter region, or ``None`` if
+            ``name`` is not a registered parameter.
+
+        Raises:
+            RuntimeError: If this graph was not loaded from a ``.wrp`` file
+                (use :attr:`is_loaded` to check).
+        """
+        if self._native_graph is None:
+            raise RuntimeError("get_param_ptr() is only supported on loaded APIC graphs")
+        return runtime.core.wp_apic_get_param_ptr(self._native_graph, name.encode("utf-8"))
+
+    @property
+    def params(self) -> dict:
+        """Mapping of parameter name to binding metadata for a loaded graph.
+
+        Each value is a dict with a single ``"size"`` key giving the parameter
+        region's size in bytes. Empty for graphs that were not loaded from a
+        ``.wrp`` file.
+
+        Returns:
+            A dict of the form ``{"param_name": {"size": int}, ...}``.
+        """
+        return dict(self._params)
+
+    @property
+    def is_loaded(self) -> bool:
+        """``True`` if this graph was loaded from a ``.wrp`` file.
+
+        Use this to distinguish graphs returned by :func:`wp.capture_load` (which
+        support :meth:`set_param`, :meth:`get_param`, and :meth:`get_param_ptr`)
+        from graphs returned by :func:`wp.capture_end` (which do not).
+        """
+        return self._native_graph is not None
 
 
 class Runtime:
     def __init__(self):
-        if platform.system() == "Darwin" and platform.machine() == "x86_64":
+        if platform.system() == "Darwin" and machine_architecture() == "x86_64":
             raise RuntimeError(
                 "Warp no longer supports Intel-based macOS (x86_64). "
                 "Please use Warp 1.9.x or earlier for Intel Mac support, "
                 "or upgrade to Apple Silicon hardware (ARM64)."
             )
+
+        if warp.config.quiet:
+            if not warp.config._deprecated_quiet_warning_seen:
+                log_warning(
+                    "warp.config.quiet is deprecated; "
+                    "use warp.config.log_level = warp.LOG_WARNING to suppress the init banner.",
+                    category=DeprecationWarning,
+                    once=True,
+                )
+                warp.config._deprecated_quiet_warning_seen = True
+            # Honor the legacy flag during the deprecation window without
+            # clobbering an explicit user log_level that's already at least
+            # this restrictive.
+            if warp.config.log_level < LOG_WARNING:
+                warp.config.log_level = LOG_WARNING
+        if warp.config.verbose:
+            if not warp.config._deprecated_verbose_warning_seen:
+                log_warning(
+                    "warp.config.verbose is deprecated; use warp.config.log_level = warp.LOG_DEBUG instead.",
+                    category=DeprecationWarning,
+                    once=True,
+                )
+                warp.config._deprecated_verbose_warning_seen = True
+            if not warp.config._suppress_verbose_log_level_mapping and warp.config.log_level > LOG_DEBUG:
+                warp.config.log_level = LOG_DEBUG
 
         bin_path = os.path.join(warp_home, "bin")
 
@@ -4072,10 +5803,24 @@ class Runtime:
 
         self.core = self.load_dll(warp_lib)
 
+        # Verify the core library version before exercising any other native ABI.
+        _verify_library_version(self.core, "warp", "wp_version", warp.config.version)
+
         if os.path.exists(llvm_lib):
             self.llvm = self.load_dll(llvm_lib)
+
+            # Verify the warp-clang version before exercising any other native ABI.
+            _verify_library_version(self.llvm, "warp-clang", "wp_warp_clang_version", warp.config.version)
+
             # setup c-types for warp-clang.dll
             self.llvm.wp_lookup.restype = ctypes.c_uint64
+
+            self.llvm.wp_load_obj.argtypes = [
+                ctypes.c_char_p,  # object_file
+                ctypes.c_char_p,  # module_name
+                ctypes.c_bool,  # use_legacy_linker
+            ]
+            self.llvm.wp_load_obj.restype = ctypes.c_int
 
             self.llvm.wp_compile_cpp.argtypes = [
                 ctypes.c_char_p,  # cpp_src
@@ -4088,6 +5833,10 @@ class Runtime:
                 ctypes.c_bool,  # tiles_in_stack_memory
                 ctypes.POINTER(ctypes.c_char_p),  # extra_flags
                 ctypes.c_int,  # optimization_level
+                ctypes.c_bool,  # verbose
+                ctypes.c_bool,  # use_precompiled_headers
+                ctypes.c_char_p,  # pch_dir
+                ctypes.c_int,  # block_dim
             ]
             self.llvm.wp_compile_cpp.restype = ctypes.c_int
 
@@ -4100,40 +5849,27 @@ class Runtime:
             ]
             self.llvm.wp_compile_cuda.restype = ctypes.c_int
 
-            if hasattr(self.llvm, "wp_llvm_version"):
-                self.llvm.wp_llvm_version.argtypes = []
-                self.llvm.wp_llvm_version.restype = ctypes.c_char_p
+            self.llvm.wp_llvm_version.argtypes = []
+            self.llvm.wp_llvm_version.restype = ctypes.c_char_p
 
-            # Verify warp-clang version (guard against missing symbol in older/mismatched DLL)
-            if hasattr(self.llvm, "wp_warp_clang_version"):
-                self.llvm.wp_warp_clang_version.argtypes = []
-                self.llvm.wp_warp_clang_version.restype = ctypes.c_char_p
+            self.llvm.wp_get_host_cpu_name.argtypes = []
+            self.llvm.wp_get_host_cpu_name.restype = ctypes.c_char_p
 
-                clang_version_ptr = self.llvm.wp_warp_clang_version()
-                if clang_version_ptr:
-                    clang_version = clang_version_ptr.decode("utf-8")
-                    if clang_version != warp.config.version:
-                        warp._src.utils.warn(
-                            f"Version mismatch detected in warp-clang library.\n"
-                            f"  Expected Warp version: {warp.config.version}\n"
-                            f"  Loaded warp-clang library version: {clang_version}\n"
-                            f"  This may occur due to environment variables or multiple Warp installations."
-                        )
-                else:
-                    warp._src.utils.warn(
-                        "warp-clang version check returned NULL.\n"
-                        "  This may indicate a corrupted or incompatible library."
-                    )
-            else:
-                warp._src.utils.warn(
-                    "warp-clang library does not support version checking.\n"
-                    "  This may indicate an older or mismatched library version."
-                )
+            self.llvm.wp_get_host_cpu_features.argtypes = []
+            self.llvm.wp_get_host_cpu_features.restype = ctypes.c_char_p
+
+            # The clang_sanitizer property calls wp_warp_clang_sanitizer on demand.
+            self.llvm.wp_warp_clang_sanitizer.argtypes = []
+            self.llvm.wp_warp_clang_sanitizer.restype = ctypes.c_char_p
         else:
             self.llvm = None
 
         # maps capture ids to graphs
         self.captures = {}
+
+        # APIC capture state (set during capture_begin, cleared at capture_end)
+        self._apic_capture = None
+        self._apic_graph = None
 
         # setup c-types for warp.dll
         try:
@@ -4144,21 +5880,33 @@ class Runtime:
             self.core.wp_is_error_output_enabled.argtypes = []
             self.core.wp_is_error_output_enabled.restype = ctypes.c_int
 
-            self.core.wp_alloc_host.argtypes = [ctypes.c_size_t]
+            self.core.wp_alloc_host.argtypes = [ctypes.c_size_t, ctypes.c_char_p]
             self.core.wp_alloc_host.restype = ctypes.c_void_p
-            self.core.wp_alloc_pinned.argtypes = [ctypes.c_size_t]
+            self.core.wp_alloc_pinned.argtypes = [ctypes.c_size_t, ctypes.c_char_p]
             self.core.wp_alloc_pinned.restype = ctypes.c_void_p
-            self.core.wp_alloc_device.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+            self.core.wp_alloc_device.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
             self.core.wp_alloc_device.restype = ctypes.c_void_p
-            self.core.wp_alloc_device_default.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+            self.core.wp_alloc_device_default.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
             self.core.wp_alloc_device_default.restype = ctypes.c_void_p
-            self.core.wp_alloc_device_async.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+            self.core.wp_alloc_device_async.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_void_p,
+                ctypes.c_char_p,
+            ]
             self.core.wp_alloc_device_async.restype = ctypes.c_void_p
+            self.core.wp_alloc_device_managed.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
+            self.core.wp_alloc_device_managed.restype = ctypes.c_void_p
 
             self.core.wp_float_to_half_bits.argtypes = [ctypes.c_float]
             self.core.wp_float_to_half_bits.restype = ctypes.c_uint16
             self.core.wp_half_bits_to_float.argtypes = [ctypes.c_uint16]
             self.core.wp_half_bits_to_float.restype = ctypes.c_float
+
+            self.core.wp_float_to_bfloat16_bits.argtypes = [ctypes.c_float]
+            self.core.wp_float_to_bfloat16_bits.restype = ctypes.c_uint16
+            self.core.wp_bfloat16_bits_to_float.argtypes = [ctypes.c_uint16]
+            self.core.wp_bfloat16_bits_to_float.restype = ctypes.c_float
 
             self.core.wp_free_host.argtypes = [ctypes.c_void_p]
             self.core.wp_free_host.restype = None
@@ -4168,13 +5916,49 @@ class Runtime:
             self.core.wp_free_device.restype = None
             self.core.wp_free_device_default.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
             self.core.wp_free_device_default.restype = None
-            self.core.wp_free_device_async.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            self.core.wp_free_device_async.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
             self.core.wp_free_device_async.restype = None
 
+            self.core.wp_alloc_tracker_enable.argtypes = [ctypes.c_int]
+            self.core.wp_alloc_tracker_enable.restype = None
+            self.core.wp_alloc_tracker_is_enabled.argtypes = []
+            self.core.wp_alloc_tracker_is_enabled.restype = ctypes.c_int
+            self.core.wp_alloc_tracker_reset.argtypes = []
+            self.core.wp_alloc_tracker_reset.restype = None
+            self.core.wp_alloc_tracker_set_tag.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+            self.core.wp_alloc_tracker_set_tag.restype = None
+            self.core.wp_alloc_tracker_push_scope.argtypes = [ctypes.c_char_p]
+            self.core.wp_alloc_tracker_push_scope.restype = None
+            self.core.wp_alloc_tracker_pop_scope.argtypes = []
+            self.core.wp_alloc_tracker_pop_scope.restype = None
+            self.core.wp_alloc_tracker_report.argtypes = [
+                ctypes.POINTER(ctypes.c_char),
+                ctypes.c_size_t,
+                ctypes.c_int,
+                ctypes.c_int,
+            ]
+            self.core.wp_alloc_tracker_report.restype = ctypes.c_size_t
+            self.core.wp_alloc_tracker_get_current_bytes.argtypes = []
+            self.core.wp_alloc_tracker_get_current_bytes.restype = ctypes.c_size_t
+            self.core.wp_alloc_tracker_get_peak_bytes.argtypes = []
+            self.core.wp_alloc_tracker_get_peak_bytes.restype = ctypes.c_size_t
+            self.core.wp_alloc_tracker_get_total_alloc_count.argtypes = []
+            self.core.wp_alloc_tracker_get_total_alloc_count.restype = ctypes.c_size_t
+            self.core.wp_alloc_tracker_get_total_alloc_bytes.argtypes = []
+            self.core.wp_alloc_tracker_get_total_alloc_bytes.restype = ctypes.c_size_t
+            self.core.wp_alloc_tracker_get_live_count.argtypes = []
+            self.core.wp_alloc_tracker_get_live_count.restype = ctypes.c_int
+
             self.core.wp_memset_host.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
-            self.core.wp_memset_host.restype = None
-            self.core.wp_memset_device.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
-            self.core.wp_memset_device.restype = None
+            self.core.wp_memset_host.restype = ctypes.c_bool
+            self.core.wp_memset_device.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_size_t,
+                ctypes.c_void_p,
+            ]
+            self.core.wp_memset_device.restype = ctypes.c_bool
 
             self.core.wp_memtile_host.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
             self.core.wp_memtile_host.restype = None
@@ -4232,6 +6016,150 @@ class Runtime:
                 ctypes.c_void_p,
             ]
             self.core.wp_memcpy_batch.restype = ctypes.c_bool
+
+            # ---- APIC (API Capture) bindings ----
+            from warp._src.apic.types import APICLaunchInfo  # noqa: PLC0415
+
+            self.core.wp_apic_create_state.argtypes = []
+            self.core.wp_apic_create_state.restype = ctypes.c_void_p
+            self.core.wp_apic_destroy_state.argtypes = [ctypes.c_void_p]
+            self.core.wp_apic_destroy_state.restype = None
+            self.core.wp_apic_begin_recording.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            self.core.wp_apic_begin_recording.restype = None
+            self.core.wp_apic_end_recording.argtypes = [ctypes.c_void_p]
+            self.core.wp_apic_end_recording.restype = None
+            self.core.wp_apic_get_recording_state.argtypes = []
+            self.core.wp_apic_get_recording_state.restype = ctypes.c_void_p
+            self.core.wp_apic_get_cuda_recording_state.argtypes = []
+            self.core.wp_apic_get_cuda_recording_state.restype = ctypes.c_void_p
+            self.core.wp_apic_get_operation_count.argtypes = [ctypes.c_void_p]
+            self.core.wp_apic_get_operation_count.restype = ctypes.c_uint32
+            self.core.wp_apic_begin_branch.argtypes = [ctypes.c_void_p]
+            self.core.wp_apic_begin_branch.restype = ctypes.c_void_p
+            self.core.wp_apic_end_branch.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            self.core.wp_apic_end_branch.restype = ctypes.c_void_p
+            self.core.wp_apic_free_branch_body.argtypes = [ctypes.c_void_p]
+            self.core.wp_apic_free_branch_body.restype = None
+            self.core.wp_apic_record_conditional.argtypes = [
+                ctypes.c_void_p,  # state
+                ctypes.c_int,  # op_type
+                ctypes.c_int32,  # cond_region_id
+                ctypes.c_uint64,  # cond_offset
+                ctypes.c_void_p,  # branch_a (consumed)
+                ctypes.c_void_p,  # branch_b (consumed)
+            ]
+            self.core.wp_apic_record_conditional.restype = None
+            self.core.wp_apic_register_memory_region_by_ptr.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.c_uint32,
+            ]
+            self.core.wp_apic_register_memory_region_by_ptr.restype = ctypes.c_uint32
+            self.core.wp_cpu_launch_kernel.argtypes = [
+                ctypes.c_void_p,  # func
+                ctypes.c_void_p,  # bounds
+                ctypes.c_void_p,  # args
+                ctypes.c_void_p,  # adj_args
+                ctypes.POINTER(APICLaunchInfo),  # apic_info
+            ]
+            self.core.wp_cpu_launch_kernel.restype = None
+            self.core.wp_apic_register_cpu_kernel.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_char_p,  # kernel_key
+                ctypes.c_char_p,  # module_hash (disambiguates same-key kernels)
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+            ]
+            self.core.wp_apic_register_cpu_kernel.restype = None
+            self.core.wp_apic_cpu_replay_state.argtypes = [ctypes.c_void_p]
+            self.core.wp_apic_cpu_replay_state.restype = ctypes.c_bool
+            self.core.wp_apic_cpu_replay_graph.argtypes = [ctypes.c_void_p]
+            self.core.wp_apic_cpu_replay_graph.restype = ctypes.c_bool
+
+            # APIC serialization bindings
+            self.core.wp_apic_register_module.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_char_p,
+                ctypes.c_char_p,
+                ctypes.c_char_p,
+                ctypes.c_int,
+            ]
+            self.core.wp_apic_register_module.restype = None
+            self.core.wp_apic_register_kernel.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_char_p,
+                ctypes.c_char_p,
+                ctypes.c_char_p,
+                ctypes.c_char_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+            ]
+            self.core.wp_apic_register_kernel.restype = None
+            self.core.wp_apic_register_binding.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+            self.core.wp_apic_register_binding.restype = None
+            self.core.wp_apic_register_ptr_location.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+            ]
+            self.core.wp_apic_register_ptr_location.restype = None
+            self.core.wp_apic_register_memory_region.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint64,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+            ]
+            self.core.wp_apic_register_memory_region.restype = None
+            self.core.wp_apic_register_mesh.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+            self.core.wp_apic_register_mesh.restype = ctypes.c_bool
+            self.core.wp_apic_state_save.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p]
+            self.core.wp_apic_state_save.restype = ctypes.c_bool
+
+            # APIC loading bindings
+            self.core.wp_apic_load_graph.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+            self.core.wp_apic_load_graph.restype = ctypes.c_void_p
+            self.core.wp_apic_destroy_graph.argtypes = [ctypes.c_void_p]
+            self.core.wp_apic_destroy_graph.restype = None
+            self.core.wp_apic_register_loaded_cpu_kernel.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_char_p,
+                ctypes.c_char_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+            ]
+            self.core.wp_apic_register_loaded_cpu_kernel.restype = None
+            self.core.wp_apic_get_num_kernels.argtypes = [ctypes.c_void_p]
+            self.core.wp_apic_get_num_kernels.restype = ctypes.c_int
+            self.core.wp_apic_get_kernel_key.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            self.core.wp_apic_get_kernel_key.restype = ctypes.c_char_p
+            self.core.wp_apic_get_kernel_module_hash.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            self.core.wp_apic_get_kernel_module_hash.restype = ctypes.c_char_p
+            self.core.wp_apic_get_kernel_module_binary_filename.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            self.core.wp_apic_get_kernel_module_binary_filename.restype = ctypes.c_char_p
+            self.core.wp_apic_get_kernel_forward_name.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            self.core.wp_apic_get_kernel_forward_name.restype = ctypes.c_char_p
+            self.core.wp_apic_get_kernel_backward_name.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            self.core.wp_apic_get_kernel_backward_name.restype = ctypes.c_char_p
+            self.core.wp_apic_set_param.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t]
+            self.core.wp_apic_set_param.restype = ctypes.c_bool
+            self.core.wp_apic_get_param.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t]
+            self.core.wp_apic_get_param.restype = ctypes.c_bool
+            self.core.wp_apic_get_param_ptr.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+            self.core.wp_apic_get_param_ptr.restype = ctypes.c_void_p
+            self.core.wp_apic_get_cuda_graph.argtypes = [ctypes.c_void_p]
+            self.core.wp_apic_get_cuda_graph.restype = ctypes.c_void_p
+            self.core.wp_apic_get_cuda_graph_exec.argtypes = [ctypes.c_void_p]
+            self.core.wp_apic_get_cuda_graph_exec.restype = ctypes.c_void_p
+            self.core.wp_apic_get_num_params.argtypes = [ctypes.c_void_p]
+            self.core.wp_apic_get_num_params.restype = ctypes.c_int
+            self.core.wp_apic_get_param_name.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            self.core.wp_apic_get_param_name.restype = ctypes.c_char_p
+            self.core.wp_apic_get_param_size.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+            self.core.wp_apic_get_param_size.restype = ctypes.c_size_t
 
             self.core.wp_array_copy_host.argtypes = [
                 ctypes.c_void_p,
@@ -4328,10 +6256,39 @@ class Runtime:
                 ctypes.c_int,
             ]
 
-            self.core.wp_array_scan_int_host.argtypes = [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_int, ctypes.c_bool]
+            self.core.wp_array_scan_int_host.argtypes = [
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_bool,
+            ]
+            self.core.wp_array_scan_int64_host.argtypes = [
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_bool,
+            ]
             self.core.wp_array_scan_float_host.argtypes = [
                 ctypes.c_uint64,
                 ctypes.c_uint64,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_bool,
+            ]
+            self.core.wp_array_scan_double_host.argtypes = [
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
                 ctypes.c_int,
                 ctypes.c_bool,
             ]
@@ -4339,23 +6296,152 @@ class Runtime:
                 ctypes.c_uint64,
                 ctypes.c_uint64,
                 ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_bool,
+            ]
+            self.core.wp_array_scan_int64_device.argtypes = [
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
                 ctypes.c_bool,
             ]
             self.core.wp_array_scan_float_device.argtypes = [
                 ctypes.c_uint64,
                 ctypes.c_uint64,
                 ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_bool,
+            ]
+            self.core.wp_array_scan_double_device.argtypes = [
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
                 ctypes.c_bool,
             ]
 
-            self.core.wp_radix_sort_pairs_int_host.argtypes = [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_int]
-            self.core.wp_radix_sort_pairs_int_device.argtypes = [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_int]
+            self.core.wp_radix_sort_pairs_int_host.argtypes = [
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+            ]
+            self.core.wp_radix_sort_pairs_int_host.restype = None
+            self.core.wp_radix_sort_pairs_int_device.argtypes = [
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+            ]
+            self.core.wp_radix_sort_pairs_int_device.restype = None
 
-            self.core.wp_radix_sort_pairs_float_host.argtypes = [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_int]
-            self.core.wp_radix_sort_pairs_float_device.argtypes = [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_int]
+            self.core.wp_radix_sort_pairs_uint_host.argtypes = [
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+            ]
+            self.core.wp_radix_sort_pairs_uint_host.restype = None
+            self.core.wp_radix_sort_pairs_uint_device.argtypes = [
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+            ]
+            self.core.wp_radix_sort_pairs_uint_device.restype = None
 
-            self.core.wp_radix_sort_pairs_int64_host.argtypes = [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_int]
-            self.core.wp_radix_sort_pairs_int64_device.argtypes = [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_int]
+            self.core.wp_radix_sort_pairs_float_host.argtypes = [
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+            ]
+            self.core.wp_radix_sort_pairs_float_host.restype = None
+            self.core.wp_radix_sort_pairs_float_device.argtypes = [
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+            ]
+            self.core.wp_radix_sort_pairs_float_device.restype = None
+
+            self.core.wp_radix_sort_pairs_double_host.argtypes = [
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+            ]
+            self.core.wp_radix_sort_pairs_double_host.restype = None
+            self.core.wp_radix_sort_pairs_double_device.argtypes = [
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+            ]
+            self.core.wp_radix_sort_pairs_double_device.restype = None
+
+            self.core.wp_radix_sort_pairs_int64_host.argtypes = [
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+            ]
+            self.core.wp_radix_sort_pairs_int64_host.restype = None
+            self.core.wp_radix_sort_pairs_int64_device.argtypes = [
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+            ]
+            self.core.wp_radix_sort_pairs_int64_device.restype = None
+
+            self.core.wp_radix_sort_pairs_uint64_host.argtypes = [
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+            ]
+            self.core.wp_radix_sort_pairs_uint64_host.restype = None
+            self.core.wp_radix_sort_pairs_uint64_device.argtypes = [
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+            ]
+            self.core.wp_radix_sort_pairs_uint64_device.restype = None
 
             self.core.wp_segmented_sort_pairs_int_host.argtypes = [
                 ctypes.c_uint64,
@@ -4365,6 +6451,7 @@ class Runtime:
                 ctypes.c_uint64,
                 ctypes.c_int,
             ]
+            self.core.wp_segmented_sort_pairs_int_host.restype = None
             self.core.wp_segmented_sort_pairs_int_device.argtypes = [
                 ctypes.c_uint64,
                 ctypes.c_uint64,
@@ -4373,6 +6460,7 @@ class Runtime:
                 ctypes.c_uint64,
                 ctypes.c_int,
             ]
+            self.core.wp_segmented_sort_pairs_int_device.restype = None
 
             self.core.wp_segmented_sort_pairs_float_host.argtypes = [
                 ctypes.c_uint64,
@@ -4382,6 +6470,7 @@ class Runtime:
                 ctypes.c_uint64,
                 ctypes.c_int,
             ]
+            self.core.wp_segmented_sort_pairs_float_host.restype = None
             self.core.wp_segmented_sort_pairs_float_device.argtypes = [
                 ctypes.c_uint64,
                 ctypes.c_uint64,
@@ -4390,6 +6479,7 @@ class Runtime:
                 ctypes.c_uint64,
                 ctypes.c_int,
             ]
+            self.core.wp_segmented_sort_pairs_float_device.restype = None
 
             self.core.wp_runlength_encode_int_host.argtypes = [
                 ctypes.c_uint64,
@@ -4405,6 +6495,56 @@ class Runtime:
                 ctypes.c_uint64,
                 ctypes.c_int,
             ]
+
+            # Deterministic mode: sort scatter records and apply
+            # component-wise segmented reduction for scalar/composite values.
+            self.core.wp_deterministic_sort_reduce_workspace_size.argtypes = [
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+            ]
+            self.core.wp_deterministic_sort_reduce_workspace_size.restype = ctypes.c_size_t
+
+            self.core.wp_deterministic_sort_reduce_device.argtypes = [
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.c_int,
+                ctypes.c_uint64,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint64,
+                ctypes.c_size_t,
+            ]
+            self.core.wp_deterministic_sort_reduce_device.restype = None
+            self.core.wp_deterministic_counter_scan_workspace_size.argtypes = [
+                ctypes.c_int,
+            ]
+            self.core.wp_deterministic_counter_scan_workspace_size.restype = ctypes.c_size_t
+            self.core.wp_deterministic_counter_scan_device.argtypes = [
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.c_int,
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.c_int,
+                ctypes.c_uint64,
+                ctypes.c_size_t,
+            ]
+            self.core.wp_deterministic_counter_scan_device.restype = None
+            self.core.wp_deterministic_counter_writeback_device.argtypes = [
+                ctypes.c_uint64,
+                ctypes.c_int,
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.c_int,
+            ]
+            self.core.wp_deterministic_counter_writeback_device.restype = None
 
             self.core.wp_bvh_create_host.restype = ctypes.c_uint64
             self.core.wp_bvh_create_host.argtypes = [
@@ -4466,10 +6606,14 @@ class Runtime:
             self.core.wp_mesh_destroy_device.argtypes = [ctypes.c_uint64]
 
             self.core.wp_mesh_refit_host.argtypes = [ctypes.c_uint64]
+            self.core.wp_mesh_refit_host.restype = None
             self.core.wp_mesh_refit_device.argtypes = [ctypes.c_uint64]
+            self.core.wp_mesh_refit_device.restype = ctypes.c_int
 
             self.core.wp_mesh_set_points_host.argtypes = [ctypes.c_uint64, warp._src.types.array_t]
+            self.core.wp_mesh_set_points_host.restype = None
             self.core.wp_mesh_set_points_device.argtypes = [ctypes.c_uint64, warp._src.types.array_t]
+            self.core.wp_mesh_set_points_device.restype = ctypes.c_int
 
             self.core.wp_mesh_set_velocities_host.argtypes = [ctypes.c_uint64, warp._src.types.array_t]
             self.core.wp_mesh_set_velocities_device.argtypes = [ctypes.c_uint64, warp._src.types.array_t]
@@ -4483,8 +6627,14 @@ class Runtime:
                 ctypes.c_int,
                 ctypes.c_double,
                 ctypes.c_void_p,
+                ctypes.c_void_p,
             ]
-            self.core.wp_hash_grid_reserve_host.argtypes = [ctypes.c_uint64, ctypes.c_int, ctypes.c_int]
+            self.core.wp_hash_grid_reserve_host.argtypes = [
+                ctypes.c_uint64,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_bool,
+            ]
 
             self.core.wp_hash_grid_create_device.argtypes = [
                 ctypes.c_void_p,
@@ -4500,8 +6650,14 @@ class Runtime:
                 ctypes.c_int,
                 ctypes.c_double,
                 ctypes.c_void_p,
+                ctypes.c_void_p,
             ]
-            self.core.wp_hash_grid_reserve_device.argtypes = [ctypes.c_uint64, ctypes.c_int, ctypes.c_int]
+            self.core.wp_hash_grid_reserve_device.argtypes = [
+                ctypes.c_uint64,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_bool,
+            ]
 
             self.core.wp_volume_create_host.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_bool, ctypes.c_bool]
             self.core.wp_volume_create_host.restype = ctypes.c_uint64
@@ -4514,6 +6670,88 @@ class Runtime:
                 ctypes.c_void_p,
             ]
             self.core.wp_volume_destroy_host.argtypes = [ctypes.c_uint64]
+            self.core.wp_volume_from_tiles_host.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_float * 9,
+                ctypes.c_float * 3,
+                ctypes.c_bool,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_char_p,
+                ctypes.c_bool,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+            ]
+            self.core.wp_volume_from_tiles_host.restype = ctypes.c_uint64
+            self.core.wp_volume_index_from_tiles_host.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_float * 9,
+                ctypes.c_float * 3,
+                ctypes.c_bool,
+                ctypes.c_bool,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+            ]
+            self.core.wp_volume_index_from_tiles_host.restype = ctypes.c_uint64
+            self.core.wp_volume_from_active_voxels_host.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_float * 9,
+                ctypes.c_float * 3,
+                ctypes.c_bool,
+                ctypes.c_bool,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+            ]
+            self.core.wp_volume_from_active_voxels_host.restype = ctypes.c_uint64
+            self.core.wp_volume_rebuild_from_tiles_host.argtypes = [
+                ctypes.c_uint64,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_float * 9,
+                ctypes.c_float * 3,
+                ctypes.c_bool,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_char_p,
+                ctypes.c_void_p,
+            ]
+            self.core.wp_volume_rebuild_from_tiles_host.restype = None
+            self.core.wp_volume_index_rebuild_from_tiles_host.argtypes = [
+                ctypes.c_uint64,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_float * 9,
+                ctypes.c_float * 3,
+                ctypes.c_bool,
+                ctypes.c_void_p,
+            ]
+            self.core.wp_volume_index_rebuild_from_tiles_host.restype = None
+            self.core.wp_volume_rebuild_from_active_voxels_host.argtypes = [
+                ctypes.c_uint64,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_float * 9,
+                ctypes.c_float * 3,
+                ctypes.c_bool,
+                ctypes.c_void_p,
+            ]
+            self.core.wp_volume_rebuild_from_active_voxels_host.restype = None
 
             self.core.wp_volume_create_device.argtypes = [
                 ctypes.c_void_p,
@@ -4537,32 +6775,87 @@ class Runtime:
                 ctypes.c_void_p,
                 ctypes.c_void_p,
                 ctypes.c_int,
+                ctypes.c_void_p,
                 ctypes.c_float * 9,
                 ctypes.c_float * 3,
                 ctypes.c_bool,
                 ctypes.c_void_p,
                 ctypes.c_uint32,
                 ctypes.c_char_p,
+                ctypes.c_bool,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
             ]
             self.core.wp_volume_from_tiles_device.restype = ctypes.c_uint64
             self.core.wp_volume_index_from_tiles_device.argtypes = [
                 ctypes.c_void_p,
                 ctypes.c_void_p,
                 ctypes.c_int,
+                ctypes.c_void_p,
                 ctypes.c_float * 9,
                 ctypes.c_float * 3,
                 ctypes.c_bool,
+                ctypes.c_bool,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
             ]
             self.core.wp_volume_index_from_tiles_device.restype = ctypes.c_uint64
             self.core.wp_volume_from_active_voxels_device.argtypes = [
                 ctypes.c_void_p,
                 ctypes.c_void_p,
                 ctypes.c_int,
+                ctypes.c_void_p,
                 ctypes.c_float * 9,
                 ctypes.c_float * 3,
                 ctypes.c_bool,
+                ctypes.c_bool,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
             ]
             self.core.wp_volume_from_active_voxels_device.restype = ctypes.c_uint64
+            self.core.wp_volume_rebuild_from_tiles_device.argtypes = [
+                ctypes.c_uint64,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_float * 9,
+                ctypes.c_float * 3,
+                ctypes.c_bool,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_char_p,
+                ctypes.c_void_p,
+            ]
+            self.core.wp_volume_rebuild_from_tiles_device.restype = None
+            self.core.wp_volume_index_rebuild_from_tiles_device.argtypes = [
+                ctypes.c_uint64,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_float * 9,
+                ctypes.c_float * 3,
+                ctypes.c_bool,
+                ctypes.c_void_p,
+            ]
+            self.core.wp_volume_index_rebuild_from_tiles_device.restype = None
+            self.core.wp_volume_rebuild_from_active_voxels_device.argtypes = [
+                ctypes.c_uint64,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_float * 9,
+                ctypes.c_float * 3,
+                ctypes.c_bool,
+                ctypes.c_void_p,
+            ]
+            self.core.wp_volume_rebuild_from_active_voxels_device.restype = None
 
             self.core.wp_volume_get_buffer_info.argtypes = [
                 ctypes.c_uint64,
@@ -4580,6 +6873,14 @@ class Runtime:
                 ctypes.POINTER(ctypes.c_uint32),
                 ctypes.POINTER(ctypes.c_uint64),
             ]
+            self.core.wp_volume_get_active_stats.argtypes = [
+                ctypes.c_uint64,
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32),
+            ]
+            self.core.wp_volume_get_active_stats.restype = None
             self.core.wp_volume_get_grid_info.argtypes = [
                 ctypes.c_uint64,
                 ctypes.POINTER(ctypes.c_uint64),
@@ -4611,21 +6912,33 @@ class Runtime:
                 ctypes.c_int,  # num_channels
                 ctypes.c_int,  # dtype
                 ctypes.c_bool,  # surface_access
+                ctypes.c_int,  # num_mip_levels
             ]
             self.core.wp_texture_create_device.restype = ctypes.c_uint64
 
-            self.core.wp_texture_destroy_device.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+            self.core.wp_texture_destroy_device.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_bool]
             self.core.wp_texture_destroy_device.restype = None
+
+            self.core.wp_texture_get_mip_level_array_device.argtypes = [
+                ctypes.c_void_p,  # context
+                ctypes.c_uint64,  # mipmap_array_handle
+                ctypes.c_int,  # level
+            ]
+            self.core.wp_texture_get_mip_level_array_device.restype = ctypes.c_uint64
 
             self.core.wp_texture_create_host.argtypes = [
                 ctypes.c_int,  # ndim
-                ctypes.POINTER(ctypes.c_int),  # shape [ndim]
+                ctypes.c_int,  # num_mip_levels
+                ctypes.POINTER(ctypes.c_int),  # mip_widths
+                ctypes.POINTER(ctypes.c_int),  # mip_heights
+                ctypes.POINTER(ctypes.c_int),  # mip_depths
                 ctypes.c_int,  # num_channels
                 ctypes.c_int,  # dtype
-                ctypes.c_int,  # filter mode
+                ctypes.c_int,  # filter_mode
+                ctypes.c_int,  # mip_filter_mode
                 ctypes.POINTER(ctypes.c_int),  # address_modes [ndim]
                 ctypes.c_bool,  # use_normalized_coords
-                ctypes.c_void_p,  # data_ptr_out
+                ctypes.POINTER(ctypes.c_void_p),  # mip_data_ptrs_out (void**)
             ]
             self.core.wp_texture_create_host.restype = ctypes.c_uint64
 
@@ -4637,8 +6950,10 @@ class Runtime:
                 ctypes.c_uint64,  # array_handle
                 ctypes.c_int,  # ndim
                 ctypes.c_int,  # filter_mode
+                ctypes.c_int,  # mip_filter_mode
                 ctypes.POINTER(ctypes.c_int),  # address_modes [ndim]
                 ctypes.c_bool,  # use_normalized_coords
+                ctypes.c_int,  # num_mip_levels
             ]
             self.core.wp_texture_object_create_device.restype = ctypes.c_uint64
 
@@ -4687,10 +7002,11 @@ class Runtime:
                 ctypes.c_void_p,  # tpl_values
                 ctypes.c_uint64,  # zero_value_mask
                 ctypes.c_bool,  # masked
-                ctypes.POINTER(ctypes.c_int),  # bsr_offsets
-                ctypes.POINTER(ctypes.c_int),  # bsr_columns
                 ctypes.POINTER(ctypes.c_int),  # prefix sum of block count to sum for each bsr block
                 ctypes.POINTER(ctypes.c_int),  # indices to ptriplet blocks to sum for each bsr block
+                ctypes.POINTER(ctypes.c_int),  # bsr_offsets
+                ctypes.POINTER(ctypes.c_int),  # bsr_row_counts
+                ctypes.POINTER(ctypes.c_int),  # bsr_columns
                 ctypes.POINTER(ctypes.c_int),  # bsr_nnz
                 ctypes.c_void_p,  # bsr_nnz_event
             ]
@@ -4702,14 +7018,37 @@ class Runtime:
                 ctypes.c_int,  # row_count
                 ctypes.c_int,  # col count
                 ctypes.c_int,  # nnz
+                ctypes.POINTER(ctypes.c_int),  # bsr_offsets
+                ctypes.POINTER(ctypes.c_int),  # bsr_row_counts
+                ctypes.POINTER(ctypes.c_int),  # bsr_columns
                 ctypes.POINTER(ctypes.c_int),  # transposed_bsr_offsets
-                ctypes.POINTER(ctypes.c_int),  # transposed_bsr_columns
-                ctypes.POINTER(ctypes.c_int),  # transposed_bsr_offsets
+                ctypes.POINTER(ctypes.c_int),  # transposed_bsr_row_counts
                 ctypes.POINTER(ctypes.c_int),  # transposed_bsr_columns
                 ctypes.POINTER(ctypes.c_int),  # src to dest block map
+                ctypes.POINTER(ctypes.c_int),  # status
             ]
             self.core.wp_bsr_transpose_host.argtypes = bsr_transpose_argtypes
             self.core.wp_bsr_transpose_device.argtypes = bsr_transpose_argtypes
+
+            bsr_compress_inplace_argtypes = [
+                ctypes.c_int,  # row_count
+                ctypes.c_int,  # block_size
+                ctypes.c_int,  # scalar size in bytes
+                ctypes.c_int,  # scalar type code
+                ctypes.c_int,  # nnz_upper_bound
+                ctypes.c_bool,  # prune_numerical_zeros
+                ctypes.c_uint64,  # zero_value_mask
+                ctypes.c_bool,  # make_compact
+                ctypes.POINTER(ctypes.c_int),  # bsr_offsets
+                ctypes.POINTER(ctypes.c_int),  # bsr_row_counts
+                ctypes.POINTER(ctypes.c_int),  # bsr_columns
+                ctypes.c_void_p,  # bsr_values
+                ctypes.c_bool,  # compress_values
+                ctypes.POINTER(ctypes.c_int),  # bsr_nnz
+                ctypes.c_void_p,  # bsr_nnz_event
+            ]
+            self.core.wp_bsr_compress_inplace_host.argtypes = bsr_compress_inplace_argtypes
+            self.core.wp_bsr_compress_inplace_device.argtypes = bsr_compress_inplace_argtypes
 
             self.core.wp_is_cuda_enabled.argtypes = None
             self.core.wp_is_cuda_enabled.restype = ctypes.c_int
@@ -4746,6 +7085,18 @@ class Runtime:
             self.core.wp_cuda_device_get_max_shared_memory.restype = ctypes.c_int
             self.core.wp_cuda_device_is_uva.argtypes = [ctypes.c_int]
             self.core.wp_cuda_device_is_uva.restype = ctypes.c_int
+            self.core.wp_cuda_device_get_pageable_memory_access.argtypes = [ctypes.c_int]
+            self.core.wp_cuda_device_get_pageable_memory_access.restype = ctypes.c_int
+            self.core.wp_cuda_device_get_direct_managed_mem_access_from_host.argtypes = [ctypes.c_int]
+            self.core.wp_cuda_device_get_direct_managed_mem_access_from_host.restype = ctypes.c_int
+            self.core.wp_cuda_device_get_host_native_atomic_supported.argtypes = [ctypes.c_int]
+            self.core.wp_cuda_device_get_host_native_atomic_supported.restype = ctypes.c_int
+            self.core.wp_cuda_device_get_managed_memory_supported.argtypes = [ctypes.c_int]
+            self.core.wp_cuda_device_get_managed_memory_supported.restype = ctypes.c_int
+            self.core.wp_cuda_device_get_concurrent_managed_access_supported.argtypes = [ctypes.c_int]
+            self.core.wp_cuda_device_get_concurrent_managed_access_supported.restype = ctypes.c_int
+            self.core.wp_cuda_pointer_get_memory_kind.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            self.core.wp_cuda_pointer_get_memory_kind.restype = ctypes.c_int
             self.core.wp_cuda_device_is_mempool_supported.argtypes = [ctypes.c_int]
             self.core.wp_cuda_device_is_mempool_supported.restype = ctypes.c_int
             self.core.wp_cuda_device_is_ipc_supported.argtypes = [ctypes.c_int]
@@ -4758,6 +7109,10 @@ class Runtime:
             self.core.wp_cuda_device_get_mempool_used_mem_current.restype = ctypes.c_uint64
             self.core.wp_cuda_device_get_mempool_used_mem_high.argtypes = [ctypes.c_int]
             self.core.wp_cuda_device_get_mempool_used_mem_high.restype = ctypes.c_uint64
+            self.core.wp_cuda_device_get_graph_mem_current.argtypes = [ctypes.c_int]
+            self.core.wp_cuda_device_get_graph_mem_current.restype = ctypes.c_uint64
+            self.core.wp_cuda_device_graph_mem_trim.argtypes = [ctypes.c_int]
+            self.core.wp_cuda_device_graph_mem_trim.restype = None
             self.core.wp_cuda_device_get_memory_info.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
             self.core.wp_cuda_device_get_memory_info.restype = None
             self.core.wp_cuda_device_get_uuid.argtypes = [ctypes.c_int, ctypes.c_char * 16]
@@ -4785,6 +7140,11 @@ class Runtime:
             self.core.wp_cuda_context_synchronize.restype = None
             self.core.wp_cuda_context_check.argtypes = [ctypes.c_void_p]
             self.core.wp_cuda_context_check.restype = ctypes.c_uint64
+
+            self.core.wp_cuda_profiler_start.argtypes = [ctypes.c_void_p]
+            self.core.wp_cuda_profiler_start.restype = ctypes.c_bool
+            self.core.wp_cuda_profiler_stop.argtypes = [ctypes.c_void_p]
+            self.core.wp_cuda_profiler_stop.restype = ctypes.c_bool
 
             self.core.wp_cuda_context_get_device_ordinal.argtypes = [ctypes.c_void_p]
             self.core.wp_cuda_context_get_device_ordinal.restype = ctypes.c_int
@@ -4846,6 +7206,10 @@ class Runtime:
             self.core.wp_cuda_stream_wait_stream.restype = None
             self.core.wp_cuda_stream_is_capturing.argtypes = [ctypes.c_void_p]
             self.core.wp_cuda_stream_is_capturing.restype = ctypes.c_int
+            self.core.wp_cuda_stream_is_blocking.argtypes = [ctypes.c_void_p]
+            self.core.wp_cuda_stream_is_blocking.restype = ctypes.c_int
+            self.core.wp_cuda_thread_exchange_capture_mode.argtypes = [ctypes.c_int]
+            self.core.wp_cuda_thread_exchange_capture_mode.restype = ctypes.c_int
             self.core.wp_cuda_stream_get_capture_id.argtypes = [ctypes.c_void_p]
             self.core.wp_cuda_stream_get_capture_id.restype = ctypes.c_uint64
             self.core.wp_cuda_stream_get_priority.argtypes = [ctypes.c_void_p]
@@ -4864,7 +7228,12 @@ class Runtime:
             self.core.wp_cuda_event_elapsed_time.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
             self.core.wp_cuda_event_elapsed_time.restype = ctypes.c_float
 
-            self.core.wp_cuda_graph_begin_capture.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+            self.core.wp_cuda_graph_begin_capture.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+            ]
             self.core.wp_cuda_graph_begin_capture.restype = ctypes.c_bool
             self.core.wp_cuda_graph_end_capture.argtypes = [
                 ctypes.c_void_p,
@@ -4991,6 +7360,17 @@ class Runtime:
             ]
             self.core.wp_cuda_graph_update_memcpy_batch.restype = ctypes.c_bool
 
+            self.core.wp_cuda_graph_insert_alloc_node.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+            self.core.wp_cuda_graph_insert_alloc_node.restype = ctypes.c_void_p
+            self.core.wp_cuda_graph_insert_free_node.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            self.core.wp_cuda_graph_insert_free_node.restype = ctypes.c_void_p
+            self.core.wp_cuda_graph_insert_empty_node.argtypes = [ctypes.c_void_p]
+            self.core.wp_cuda_graph_insert_empty_node.restype = ctypes.c_void_p
+            self.core.wp_cuda_graph_node_depends_on.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            self.core.wp_cuda_graph_node_depends_on.restype = ctypes.c_int
+            self.core.wp_cuda_graph_alloc_query.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            self.core.wp_cuda_graph_alloc_query.restype = ctypes.c_int
+
             self.core.wp_cuda_compile_program.argtypes = [
                 ctypes.c_char_p,  # cuda_src
                 ctypes.c_char_p,  # program name
@@ -5050,6 +7430,9 @@ class Runtime:
                 ctypes.c_int,  # b_arrangement
                 ctypes.c_int,  # c_arrangement
                 ctypes.c_int,  # num threads
+                ctypes.c_int,  # lda
+                ctypes.c_int,  # ldb
+                ctypes.c_int,  # ldc
             ]
             self.core.wp_cuda_compile_dot.restype = ctypes.c_bool
 
@@ -5090,6 +7473,28 @@ class Runtime:
             self.core.wp_cuda_configure_kernel_shared_memory.argtypes = [ctypes.c_void_p, ctypes.c_int]
             self.core.wp_cuda_configure_kernel_shared_memory.restype = ctypes.c_bool
 
+            self.core.wp_cuda_get_kernel_static_shared_memory.argtypes = [
+                ctypes.c_void_p,  # context
+                ctypes.c_void_p,  # kernel (CUfunction)
+            ]
+            self.core.wp_cuda_get_kernel_static_shared_memory.restype = ctypes.c_int
+
+            self.core.wp_cuda_set_kernel_cluster_attrs.argtypes = [
+                ctypes.c_void_p,  # kernel (CUfunction)
+                ctypes.c_int,  # cx
+                ctypes.c_int,  # cy
+                ctypes.c_int,  # cz
+            ]
+            self.core.wp_cuda_set_kernel_cluster_attrs.restype = ctypes.c_bool
+
+            self.core.wp_cuda_get_max_cluster_dim.argtypes = [
+                ctypes.c_void_p,  # context
+                ctypes.c_void_p,  # kernel (CUfunction)
+                ctypes.c_int,  # block_dim
+                ctypes.c_int,  # dynamic_smem_bytes
+            ]
+            self.core.wp_cuda_get_max_cluster_dim.restype = ctypes.c_int
+
             self.core.wp_cuda_get_suggested_block_size.argtypes = [
                 ctypes.c_void_p,
                 ctypes.c_void_p,
@@ -5103,11 +7508,14 @@ class Runtime:
                 ctypes.c_void_p,
                 ctypes.c_void_p,
                 ctypes.c_size_t,
-                ctypes.c_int,
-                ctypes.c_int,
-                ctypes.c_int,
+                ctypes.c_int,  # max_blocks
+                ctypes.c_int,  # block_dim
+                ctypes.c_int,  # grid_stride (1 = grid-stride loop kernel, 0 = lean 3D kernel)
+                ctypes.c_int,  # cluster_dim
+                ctypes.c_int,  # shared_memory_bytes
                 ctypes.POINTER(ctypes.c_void_p),
                 ctypes.c_void_p,
+                ctypes.c_void_p,  # const APICLaunchInfo* (NULL when not recording)
             ]
             self.core.wp_cuda_launch_kernel.restype = ctypes.c_size_t
 
@@ -5145,7 +7553,7 @@ class Runtime:
             self.core.wp_cuda_timing_begin.restype = None
             self.core.wp_cuda_timing_get_result_count.argtypes = []
             self.core.wp_cuda_timing_get_result_count.restype = int
-            self.core.wp_cuda_timing_end.argtypes = []
+            self.core.wp_cuda_timing_end.argtypes = [ctypes.POINTER(timing_result_t), ctypes.c_int]
             self.core.wp_cuda_timing_end.restype = None
 
             self.core.wp_graph_coloring.argtypes = [
@@ -5168,13 +7576,10 @@ class Runtime:
             self.core.wp_init.argtypes = [ctypes.c_char_p]
             self.core.wp_init.restype = ctypes.c_int
 
-            self.core.wp_version.argtypes = []
-            self.core.wp_version.restype = ctypes.c_char_p
-
         except AttributeError as e:
             raise RuntimeError(f"Setting C-types for {warp_lib} failed. It may need rebuilding.") from e
 
-        # Diagnostics query functions (optional — guard for older native libraries)
+        # Diagnostics query functions
         for name, restype in [
             ("wp_nanovdb_version", ctypes.c_char_p),
             ("wp_host_compiler_version", ctypes.c_char_p),
@@ -5184,15 +7589,19 @@ class Runtime:
             ("wp_is_verify_fp_enabled", ctypes.c_int),
             ("wp_is_fast_math_enabled", ctypes.c_int),
         ]:
-            if hasattr(self.core, name):
-                getattr(self.core, name).argtypes = []
-                getattr(self.core, name).restype = restype
+            getattr(self.core, name).argtypes = []
+            getattr(self.core, name).restype = restype
 
         # Initialize with version verification
         error = self.core.wp_init(warp.config.version.encode("utf-8"))
 
         if error != 0:
-            raise Exception("Warp initialization failed")
+            native_error_ptr = self.core.wp_get_error_string()
+            native_error = native_error_ptr.decode("utf-8") if native_error_ptr else "unknown"
+            raise RuntimeError(
+                f"Warp initialization failed with error code {error} for Warp version {warp.config.version}: "
+                f"{native_error}"
+            )
 
         self.device_map = {}  # device lookup by alias
         self.context_map = {}  # device lookup by context
@@ -5217,6 +7626,8 @@ class Runtime:
 
         self.cuda_devices = []
         self.cuda_primary_devices = []
+        self.cuda_peer_access_enabled = {}
+        self.cuda_mempool_access_enabled = {}
         self.nvrtc_supported_archs = set()
 
         cuda_device_count = 0
@@ -5308,7 +7719,7 @@ class Runtime:
         self.tape = None
 
         # print device and version information
-        if not warp.config.quiet:
+        if not warp.config.quiet and warp.config.log_level <= warp.LOG_INFO:
             greeting = []
 
             greeting.append(f"Warp {warp.config.version} initialized:")
@@ -5399,7 +7810,7 @@ class Runtime:
             greeting.append("   Kernel cache:")
             greeting.append(f"     {warp.config.kernel_cache_dir}")
 
-            print("\n".join(greeting))
+            log_info("\n".join(greeting))
 
         if cuda_device_count > 0:
             # ensure initialization did not change the initial context (e.g. querying available memory)
@@ -5418,11 +7829,11 @@ class Runtime:
                 # This should not happen on any system officially supported by Warp.  UVA is not available
                 # on 32-bit Windows, which we don't support.  Nonetheless, we should check and report a
                 # warning out of abundance of caution.  It may help with debugging a broken VM setup etc.
-                warp._src.utils.warn(
+                log_warning(
                     f"\n   Support for Unified Virtual Addressing (UVA) was not detected on devices {devices_without_uva}."
                 )
             if devices_without_mempool:
-                warp._src.utils.warn(
+                log_warning(
                     f"\n   Support for CUDA memory pools was not detected on devices {devices_without_mempool}."
                     "\n   This prevents memory allocations in CUDA graphs and may result in poor performance."
                     "\n   Is the UVM driver enabled?"
@@ -5438,10 +7849,23 @@ class Runtime:
                     f"The minimum required CUDA driver version is {self.min_driver_version[0]}.{self.min_driver_version[1]}, "
                     f"but the installed CUDA driver version is {self.driver_version[0]}.{self.driver_version[1]}."
                 )
-                msg.append("Visit https://nvidia.github.io/warp/user_guide/installation.html for guidance.")
-                warp._src.utils.warn("\n   ".join(msg))
+                msg.append("Visit https://nvidia.github.io/warp/stable/user_guide/installation.html for guidance.")
+                log_warning("\n   ".join(msg))
 
-    def get_pch_dir(self) -> str | None:
+    def _get_or_create_pch_dir(self) -> str:
+        """Return a per-thread temporary directory for precompiled header files.
+
+        Both NVRTC (CUDA) and Clang (CPU) precompiled headers share the same
+        directory. Callers are responsible for checking preconditions before
+        calling this method.
+        """
+        tid = threading.get_ident()
+        with self._pch_dirs_lock:
+            if tid not in self._pch_dirs:
+                self._pch_dirs[tid] = tempfile.TemporaryDirectory(prefix="wp_pch_")
+            return self._pch_dirs[tid].name
+
+    def get_nvrtc_pch_dir(self) -> str | None:
         """Return a per-thread temporary directory for NVRTC precompiled header files.
 
         Returns ``None`` when CUDA is not enabled or the toolkit version is
@@ -5449,11 +7873,18 @@ class Runtime:
         """
         if self.toolkit_version is None or self.toolkit_version >= (13, 0):
             return None
-        tid = threading.get_ident()
-        with self._pch_dirs_lock:
-            if tid not in self._pch_dirs:
-                self._pch_dirs[tid] = tempfile.TemporaryDirectory(prefix="wp_pch_")
-            return self._pch_dirs[tid].name
+        return self._get_or_create_pch_dir()
+
+    def get_clang_pch_dir(self) -> str | None:
+        """Return a per-thread temporary directory for Clang precompiled header files.
+
+        Warp does not discover or reuse directories created by earlier runtime instances.
+
+        Returns ``None`` when ``warp-clang`` is not loaded.
+        """
+        if self.llvm is None:
+            return None
+        return self._get_or_create_pch_dir()
 
     def get_error_string(self):
         return self.core.wp_get_error_string().decode("utf-8")
@@ -5462,19 +7893,9 @@ class Runtime:
         """Get the version of the Warp core library.
 
         Returns:
-            Version string, or "unknown" if version cannot be determined.
+            Version string.
         """
-        if not hasattr(self.core, "wp_version"):
-            return "unknown"
-
-        try:
-            version_ptr = self.core.wp_version()
-            if version_ptr:
-                return version_ptr.decode("utf-8")
-        except (AttributeError, OSError, UnicodeDecodeError):
-            pass
-
-        return "unknown"
+        return self.core.wp_version().decode("utf-8")
 
     def get_warp_clang_version(self) -> str:
         """Get the version of the Warp CPU compilation backend (uses LLVM/Clang).
@@ -5483,44 +7904,24 @@ class Runtime:
         of the LLVM/Clang compiler that is statically linked into it.
 
         Returns:
-            Version string, or "unknown" if version cannot be determined.
+            Version string, or "unknown" if the warp-clang library is not present.
         """
         if self.llvm is None:
             return "unknown"
 
-        if not hasattr(self.llvm, "wp_warp_clang_version"):
-            # Already warned during init
-            return "unknown"
-
-        try:
-            clang_version_ptr = self.llvm.wp_warp_clang_version()
-            if clang_version_ptr:
-                return clang_version_ptr.decode("utf-8")
-        except (AttributeError, OSError, UnicodeDecodeError):
-            pass
-
-        return "unknown"
+        return self.llvm.wp_warp_clang_version().decode("utf-8")
 
     def get_llvm_version(self) -> str:
         """Get the LLVM version statically linked into the warp-clang library.
 
         Returns:
-            Version string (e.g., ``"22.0.0"``), or ``"unknown"`` if unavailable.
+            Version string (e.g., ``"22.0.0"``), or ``"unknown"`` if the warp-clang
+            library is not present.
         """
         if self.llvm is None:
             return "unknown"
 
-        if not hasattr(self.llvm, "wp_llvm_version"):
-            return "unknown"
-
-        try:
-            version_ptr = self.llvm.wp_llvm_version()
-            if version_ptr:
-                return version_ptr.decode("utf-8")
-        except (AttributeError, OSError, UnicodeDecodeError):
-            pass
-
-        return "unknown"
+        return self.llvm.wp_llvm_version().decode("utf-8")
 
     def get_nanovdb_version(self) -> str:
         """Get the NanoVDB version bundled with Warp.
@@ -5582,6 +7983,13 @@ class Runtime:
 
         return None
 
+    @property
+    def clang_sanitizer(self) -> str:
+        """Sanitizer ``warp-clang`` was built with (e.g. ``"address"``), or ``""`` if none / no LLVM."""
+        if self.llvm is None:
+            return ""
+        return self.llvm.wp_warp_clang_sanitizer().decode("utf-8")
+
     def load_dll(self, dll_path):
         try:
             dll = ctypes.CDLL(dll_path, winmode=0)
@@ -5590,7 +7998,7 @@ class Runtime:
                 raise RuntimeError(
                     f"Failed to load the shared library '{dll_path}'.\n"
                     "The execution environment's libstdc++ runtime is older than the version the Warp library was built for.\n"
-                    "See https://nvidia.github.io/warp/user_guide/installation.html#conda-environments for details."
+                    "See https://nvidia.github.io/warp/stable/user_guide/installation.html#conda-environments for details."
                 ) from e
             else:
                 raise RuntimeError(f"Failed to load the shared library '{dll_path}'") from e
@@ -5699,9 +8107,20 @@ class Runtime:
         if device is None or not device.is_cuda:
             raise RuntimeError(f"Invalid CUDA device alias '{alias}'")
 
+        target_context = device.context
+        target_ordinal = device.ordinal
+
         del self.device_map[alias]
-        del self.context_map[device.context]
+        del self.context_map[target_context]
         self.cuda_devices.remove(device)
+
+        for key in list(self.cuda_peer_access_enabled):
+            if target_context in key:
+                del self.cuda_peer_access_enabled[key]
+
+        for key in list(self.cuda_mempool_access_enabled):
+            if target_ordinal in key:
+                del self.cuda_mempool_access_enabled[key]
 
     def verify_cuda_device(self, device: DeviceLike = None) -> None:
         if warp.config.verify_cuda:
@@ -5772,7 +8191,7 @@ def is_cuda_driver_initialized() -> bool:
 
 
 def is_cubql_available() -> bool:
-    """Check whether the cuBQL BVH backend is available.
+    """Check whether the cuBQL BVH builder is available.
 
     Returns:
         ``True`` if the native library was compiled with cuBQL support, ``False`` otherwise.
@@ -5782,9 +8201,7 @@ def is_cubql_available() -> bool:
     """
     init()
 
-    if hasattr(runtime.core, "wp_is_cubql_enabled"):
-        return bool(runtime.core.wp_is_cubql_enabled())
-    return False
+    return bool(runtime.core.wp_is_cubql_enabled())
 
 
 def get_cuda_supported_archs() -> list[int]:
@@ -5904,6 +8321,34 @@ def unmap_cuda_device(alias: str) -> None:
     runtime.unmap_cuda_device(alias)
 
 
+def _is_graph_capture_allocation_supported(device: DeviceLike) -> bool:
+    """Whether ``device`` can allocate memory during a graph capture.
+
+    This is the capability the capture / allocation code paths actually need, kept
+    separate from the public memory-pool API. CUDA requires a memory pool because
+    ``cudaMalloc`` is not capture-safe, so the answer derives from mempool support.
+    CPU/APIC capture allocates through the host allocator and stays valid via APIC
+    region tracking + retention, so allocation during capture is always supported.
+    """
+    device = runtime.get_device(device)
+    if device.is_cpu:
+        return True
+    return device.is_mempool_supported
+
+
+def _is_graph_capture_allocation_enabled(device: DeviceLike) -> bool:
+    """Whether allocation during a graph capture is currently enabled on ``device``.
+
+    CUDA derives this from whether its memory pool is enabled (the pool allocator must
+    be active for ``cudaMallocAsync`` during capture); CPU is always enabled because
+    host allocation needs no pool.
+    """
+    device = runtime.get_device(device)
+    if device.is_cpu:
+        return True
+    return device.is_mempool_enabled
+
+
 def is_mempool_supported(device: DeviceLike) -> bool:
     """Check if CUDA memory pool allocators are available on the device.
 
@@ -5934,6 +8379,69 @@ def is_mempool_enabled(device: DeviceLike) -> bool:
     device = runtime.get_device(device)
 
     return device.is_mempool_enabled
+
+
+def get_cuda_max_cluster_dim(
+    kernel,
+    device: DeviceLike = None,
+    *,
+    block_dim: int | None = None,
+    dynamic_smem_bytes: int = 0,
+) -> int:
+    """Return the maximum ``cluster_dim`` *kernel* can launch with on *device*.
+
+    Probes the CUDA driver via ``cuOccupancyMaxActiveClusters`` for cluster
+    sizes from 16 down to 2 and returns the largest one the driver reports as
+    launchable. The result reflects actual hardware capability: integrated
+    Hopper+ SoCs (NVIDIA Thor sm_101, DGX Spark sm_121) cap at the portable 8,
+    while Hopper and Blackwell desktop parts typically support 16.
+
+    For a plain kernel (no ``cluster_dim`` declared) the result is the
+    device's true cluster limit. For a kernel with ``cluster_dim`` declared,
+    the driver only accepts that declared size, so the function returns the
+    declared value when the device supports it, or ``1`` when it does not.
+
+    Args:
+        kernel: A ``@wp.kernel``-decorated kernel instance.
+        device: Target device. Defaults to the current device.
+        block_dim: Threads per block at launch. If ``None``, uses the kernel's
+            module-resolved ``block_dim``.
+        dynamic_smem_bytes: Dynamic shared memory bytes used at launch.
+
+    Returns:
+        The maximum ``cluster_dim`` as a 1D CTA count. Returns ``1`` on devices
+        with compute capability < 9.0, on non-CUDA devices, and on driver error.
+    """
+    init()
+
+    device = runtime.get_device(device)
+    if not device.is_cuda or device.arch < 90:
+        return 1
+
+    if block_dim is None:
+        block_dim = kernel.module.options.get("block_dim", 256)
+
+    # ``Module.load(device, block_dim)`` mutates ``module.options["block_dim"]``
+    # as a side effect.  Snapshot and restore so this query helper has no
+    # observable effect on subsequent launches that don't pass ``block_dim``.
+    prior_block_dim = kernel.module.options["block_dim"]
+    try:
+        module_exec = kernel.module.load(device, block_dim)
+        if module_exec is None:
+            return 1
+
+        hooks = module_exec.get_kernel_hooks(kernel)
+        forward_handle = hooks.forward
+        if not forward_handle:
+            return 1
+
+        return int(
+            runtime.core.wp_cuda_get_max_cluster_dim(
+                device.context, forward_handle, int(block_dim), int(dynamic_smem_bytes)
+            )
+        )
+    finally:
+        kernel.module.options["block_dim"] = prior_block_dim
 
 
 def set_mempool_enabled(device: DeviceLike, enable: bool) -> None:
@@ -5970,6 +8478,63 @@ def set_mempool_enabled(device: DeviceLike, enable: bool) -> None:
     else:
         if enable:
             raise ValueError("Memory pools are only supported on CUDA devices")
+
+
+def set_cuda_allocator(allocator: Allocator | None) -> None:
+    """Set the memory allocator for all CUDA devices.
+
+    Any object with ``allocate(size_in_bytes) -> int`` and
+    ``deallocate(ptr, size_in_bytes)`` methods can be used.
+
+    Pass ``None`` to restore the built-in allocator.
+
+    Args:
+        allocator: An :class:`Allocator`-compatible object, or ``None``.
+    """
+    init()
+    _validate_allocator(allocator)
+    devices = get_cuda_devices()
+    if not devices:
+        raise RuntimeError("set_cuda_allocator: no CUDA devices available")
+    for device in devices:
+        device._custom_allocator = allocator
+
+
+def set_device_allocator(device: DeviceLike, allocator: Allocator | None) -> None:
+    """Set the memory allocator for a specific CUDA device.
+
+    Pass ``None`` to restore the built-in allocator.
+
+    Args:
+        device: The CUDA device.
+        allocator: An :class:`Allocator`-compatible object, or ``None``.
+    """
+    init()
+    device = runtime.get_device(device)
+    if not device.is_cuda:
+        raise RuntimeError("Custom allocators are only supported on CUDA devices")
+    _validate_allocator(allocator)
+    device._custom_allocator = allocator
+
+
+def get_device_allocator(device: DeviceLike) -> Allocator:
+    """Get the current effective memory allocator for a device.
+
+    For CUDA devices, returns the custom allocator if one has been set via
+    :func:`set_device_allocator` or :func:`set_cuda_allocator`, otherwise
+    returns the device's current built-in allocator.
+
+    For CPU devices, returns the default host memory allocator.
+
+    Args:
+        device: The device to query.
+
+    Returns:
+        The current allocator for the device.
+    """
+    init()
+    device = runtime.get_device(device)
+    return device.get_allocator()
 
 
 def set_mempool_release_threshold(device: DeviceLike, threshold: int | float) -> None:
@@ -6123,6 +8688,14 @@ def is_peer_access_supported(target_device: DeviceLike, peer_device: DeviceLike)
     return bool(runtime.core.wp_cuda_is_peer_access_supported(target_device.ordinal, peer_device.ordinal))
 
 
+def _peer_access_cache_key(target_device: Device, peer_device: Device):
+    return target_device.context, peer_device.context
+
+
+def _mempool_access_cache_key(target_device: Device, peer_device: Device):
+    return target_device.ordinal, peer_device.ordinal
+
+
 def is_peer_access_enabled(target_device: DeviceLike, peer_device: DeviceLike) -> bool:
     """Check if ``peer_device`` can currently access the memory of ``target_device``.
 
@@ -6141,7 +8714,22 @@ def is_peer_access_enabled(target_device: DeviceLike, peer_device: DeviceLike) -
     if not target_device.is_cuda or not peer_device.is_cuda:
         return False
 
-    return bool(runtime.core.wp_cuda_is_peer_access_enabled(target_device.context, peer_device.context))
+    if target_device.context == peer_device.context:
+        return True
+
+    key = _peer_access_cache_key(target_device, peer_device)
+    if peer_device.is_capturing:
+        return runtime.cuda_peer_access_enabled.get(key, False)
+
+    enabled = bool(runtime.core.wp_cuda_is_peer_access_enabled(target_device.context, peer_device.context))
+    runtime.cuda_peer_access_enabled[key] = enabled
+
+    return enabled
+
+
+def _set_cached_peer_access_enabled(target_device: Device, peer_device: Device, enable: bool) -> None:
+    if target_device.is_cuda and peer_device.is_cuda and target_device.context != peer_device.context:
+        runtime.cuda_peer_access_enabled[_peer_access_cache_key(target_device, peer_device)] = enable
 
 
 def set_peer_access_enabled(target_device: DeviceLike, peer_device: DeviceLike, enable: bool) -> None:
@@ -6160,12 +8748,14 @@ def set_peer_access_enabled(target_device: DeviceLike, peer_device: DeviceLike, 
     peer_device = runtime.get_device(peer_device)
 
     if not target_device.is_cuda or not peer_device.is_cuda:
+        _set_cached_peer_access_enabled(target_device, peer_device, False)
         if enable:
             raise ValueError("Peer access is only supported between CUDA devices")
         else:
             return
 
     if not is_peer_access_supported(target_device, peer_device):
+        _set_cached_peer_access_enabled(target_device, peer_device, False)
         if enable:
             raise RuntimeError(f"Device {peer_device} cannot access device {target_device}")
         else:
@@ -6174,6 +8764,8 @@ def set_peer_access_enabled(target_device: DeviceLike, peer_device: DeviceLike, 
     if not runtime.core.wp_cuda_set_peer_access_enabled(target_device.context, peer_device.context, int(enable)):
         action = "enable" if enable else "disable"
         raise RuntimeError(f"Failed to {action} peer access from device {peer_device} to device {target_device}")
+
+    _set_cached_peer_access_enabled(target_device, peer_device, enable)
 
 
 def is_mempool_access_supported(target_device: DeviceLike, peer_device: DeviceLike) -> bool:
@@ -6212,7 +8804,22 @@ def is_mempool_access_enabled(target_device: DeviceLike, peer_device: DeviceLike
     if not peer_device.is_cuda or not target_device.is_cuda or not target_device.is_mempool_supported:
         return False
 
-    return bool(runtime.core.wp_cuda_is_mempool_access_enabled(target_device.ordinal, peer_device.ordinal))
+    if target_device == peer_device:
+        return True
+
+    key = _mempool_access_cache_key(target_device, peer_device)
+    if peer_device.is_capturing:
+        return runtime.cuda_mempool_access_enabled.get(key, False)
+
+    enabled = bool(runtime.core.wp_cuda_is_mempool_access_enabled(target_device.ordinal, peer_device.ordinal))
+    runtime.cuda_mempool_access_enabled[key] = enabled
+
+    return enabled
+
+
+def _set_cached_mempool_access_enabled(target_device: Device, peer_device: Device, enable: bool) -> None:
+    if target_device.is_cuda and peer_device.is_cuda and target_device != peer_device:
+        runtime.cuda_mempool_access_enabled[_mempool_access_cache_key(target_device, peer_device)] = enable
 
 
 def set_mempool_access_enabled(target_device: DeviceLike, peer_device: DeviceLike, enable: bool) -> None:
@@ -6228,18 +8835,21 @@ def set_mempool_access_enabled(target_device: DeviceLike, peer_device: DeviceLik
     peer_device = runtime.get_device(peer_device)
 
     if not target_device.is_cuda or not peer_device.is_cuda:
+        _set_cached_mempool_access_enabled(target_device, peer_device, False)
         if enable:
             raise ValueError("Memory pool access is only supported between CUDA devices")
         else:
             return
 
     if not target_device.is_mempool_supported:
+        _set_cached_mempool_access_enabled(target_device, peer_device, False)
         if enable:
             raise RuntimeError(f"Device {target_device} does not support memory pools")
         else:
             return
 
     if not is_peer_access_supported(target_device, peer_device):
+        _set_cached_mempool_access_enabled(target_device, peer_device, False)
         if enable:
             raise RuntimeError(f"Device {peer_device} cannot access device {target_device}")
         else:
@@ -6248,6 +8858,8 @@ def set_mempool_access_enabled(target_device: DeviceLike, peer_device: DeviceLik
     if not runtime.core.wp_cuda_set_mempool_access_enabled(target_device.ordinal, peer_device.ordinal, int(enable)):
         action = "enable" if enable else "disable"
         raise RuntimeError(f"Failed to {action} memory pool access from device {peer_device} to device {target_device}")
+
+    _set_cached_mempool_access_enabled(target_device, peer_device, enable)
 
 
 def get_stream(device: DeviceLike = None) -> Stream:
@@ -6433,7 +9045,7 @@ class RegisteredGLBuffer:
                 self.warp_buffer = None
                 self.warp_buffer_cpu = None
                 if not RegisteredGLBuffer.__fallback_warning_shown:
-                    warp._src.utils.warn(
+                    log_warning(
                         "Could not register GL buffer since CUDA/OpenGL interoperability is not available. Falling back to copy operations between the Warp array and the OpenGL buffer.",
                     )
                     RegisteredGLBuffer.__fallback_warning_shown = True
@@ -6512,6 +9124,7 @@ def zeros(
     device: DeviceLike = None,
     requires_grad: bool = False,
     pinned: bool = False,
+    retain_grad: bool = False,
     **kwargs,
 ) -> warp.array:
     """Return a zero-initialized array.
@@ -6522,12 +9135,21 @@ def zeros(
         device: Device that array will live on
         requires_grad: Whether the array will be tracked for back propagation
         pinned: Whether the array uses pinned host memory (only applicable to CPU arrays)
+        retain_grad: Whether to preserve gradients during backward instead of zeroing after read
 
     Returns:
         A warp.array object representing the allocation
     """
 
-    arr = empty(shape=shape, dtype=dtype, device=device, requires_grad=requires_grad, pinned=pinned, **kwargs)
+    arr = empty(
+        shape=shape,
+        dtype=dtype,
+        device=device,
+        requires_grad=requires_grad,
+        pinned=pinned,
+        retain_grad=retain_grad,
+        **kwargs,
+    )
 
     arr.zero_()
 
@@ -6535,7 +9157,11 @@ def zeros(
 
 
 def zeros_like(
-    src: Array, device: DeviceLike = None, requires_grad: bool | None = None, pinned: bool | None = None
+    src: Array,
+    device: DeviceLike = None,
+    requires_grad: bool | None = None,
+    pinned: bool | None = None,
+    retain_grad: bool = False,
 ) -> warp.array:
     """Return a zero-initialized array with the same type and dimension of another array.
 
@@ -6544,12 +9170,13 @@ def zeros_like(
         device: The device where the new array will be created (defaults to src.device)
         requires_grad: Whether the array will be tracked for back propagation
         pinned: Whether the array uses pinned host memory (only applicable to CPU arrays)
+        retain_grad: Whether to preserve gradients during backward instead of zeroing after read
 
     Returns:
         A warp.array object representing the allocation
     """
 
-    arr = empty_like(src, device=device, requires_grad=requires_grad, pinned=pinned)
+    arr = empty_like(src, device=device, requires_grad=requires_grad, pinned=pinned, retain_grad=retain_grad)
 
     arr.zero_()
 
@@ -6562,6 +9189,7 @@ def ones(
     device: DeviceLike = None,
     requires_grad: bool = False,
     pinned: bool = False,
+    retain_grad: bool = False,
     **kwargs,
 ) -> warp.array:
     """Return a one-initialized array.
@@ -6572,16 +9200,30 @@ def ones(
         device: Device that array will live on
         requires_grad: Whether the array will be tracked for back propagation
         pinned: Whether the array uses pinned host memory (only applicable to CPU arrays)
+        retain_grad: Whether to preserve gradients during backward instead of zeroing after read
 
     Returns:
         A warp.array object representing the allocation
     """
 
-    return full(shape=shape, value=1, dtype=dtype, device=device, requires_grad=requires_grad, pinned=pinned, **kwargs)
+    return full(
+        shape=shape,
+        value=1,
+        dtype=dtype,
+        device=device,
+        requires_grad=requires_grad,
+        pinned=pinned,
+        retain_grad=retain_grad,
+        **kwargs,
+    )
 
 
 def ones_like(
-    src: Array, device: DeviceLike = None, requires_grad: bool | None = None, pinned: bool | None = None
+    src: Array,
+    device: DeviceLike = None,
+    requires_grad: bool | None = None,
+    pinned: bool | None = None,
+    retain_grad: bool = False,
 ) -> warp.array:
     """Return a one-initialized array with the same type and dimension of another array.
 
@@ -6590,12 +9232,13 @@ def ones_like(
         device: The device where the new array will be created (defaults to src.device)
         requires_grad: Whether the array will be tracked for back propagation
         pinned: Whether the array uses pinned host memory (only applicable to CPU arrays)
+        retain_grad: Whether to preserve gradients during backward instead of zeroing after read
 
     Returns:
         A warp.array object representing the allocation
     """
 
-    return full_like(src, 1, device=device, requires_grad=requires_grad, pinned=pinned)
+    return full_like(src, 1, device=device, requires_grad=requires_grad, pinned=pinned, retain_grad=retain_grad)
 
 
 def full(
@@ -6605,6 +9248,7 @@ def full(
     device: DeviceLike = None,
     requires_grad: bool = False,
     pinned: bool = False,
+    retain_grad: bool = False,
     **kwargs,
 ) -> warp.array:
     """Return an array with all elements initialized to the given value.
@@ -6616,6 +9260,7 @@ def full(
         device: Device that array will live on
         requires_grad: Whether the array will be tracked for back propagation
         pinned: Whether the array uses pinned host memory (only applicable to CPU arrays)
+        retain_grad: Whether to preserve gradients during backward instead of zeroing after read
 
     Returns:
         A warp.array object representing the allocation
@@ -6657,7 +9302,15 @@ def full(
         else:
             raise ValueError(f"Invalid value type for Warp array: {value_type}")
 
-    arr = empty(shape=shape, dtype=dtype, device=device, requires_grad=requires_grad, pinned=pinned, **kwargs)
+    arr = empty(
+        shape=shape,
+        dtype=dtype,
+        device=device,
+        requires_grad=requires_grad,
+        pinned=pinned,
+        retain_grad=retain_grad,
+        **kwargs,
+    )
 
     arr.fill_(value)
 
@@ -6670,6 +9323,7 @@ def full_like(
     device: DeviceLike = None,
     requires_grad: bool | None = None,
     pinned: bool | None = None,
+    retain_grad: bool = False,
 ) -> warp.array:
     """Return an array with all elements initialized to the given value with the same type and dimension of another array.
 
@@ -6679,12 +9333,13 @@ def full_like(
         device: The device where the new array will be created (defaults to src.device)
         requires_grad: Whether the array will be tracked for back propagation
         pinned: Whether the array uses pinned host memory (only applicable to CPU arrays)
+        retain_grad: Whether to preserve gradients during backward instead of zeroing after read
 
     Returns:
         A warp.array object representing the allocation
     """
 
-    arr = empty_like(src, device=device, requires_grad=requires_grad, pinned=pinned)
+    arr = empty_like(src, device=device, requires_grad=requires_grad, pinned=pinned, retain_grad=retain_grad)
 
     arr.fill_(value)
 
@@ -6692,7 +9347,11 @@ def full_like(
 
 
 def clone(
-    src: warp.array, device: DeviceLike = None, requires_grad: bool | None = None, pinned: bool | None = None
+    src: warp.array,
+    device: DeviceLike = None,
+    requires_grad: bool | None = None,
+    pinned: bool | None = None,
+    retain_grad: bool = False,
 ) -> warp.array:
     """Clone an existing array, allocating a copy of the src memory.
 
@@ -6701,12 +9360,13 @@ def clone(
         device: The device where the new array will be created (defaults to src.device)
         requires_grad: Whether the array will be tracked for back propagation
         pinned: Whether the array uses pinned host memory (only applicable to CPU arrays)
+        retain_grad: Whether to preserve gradients during backward instead of zeroing after read
 
     Returns:
         A warp.array object representing the allocation
     """
 
-    arr = empty_like(src, device=device, requires_grad=requires_grad, pinned=pinned)
+    arr = empty_like(src, device=device, requires_grad=requires_grad, pinned=pinned, retain_grad=retain_grad)
 
     warp.copy(arr, src)
 
@@ -6719,6 +9379,7 @@ def empty(
     device: DeviceLike = None,
     requires_grad: bool = False,
     pinned: bool = False,
+    retain_grad: bool = False,
     **kwargs,
 ) -> warp.array:
     """Return an uninitialized array.
@@ -6729,6 +9390,7 @@ def empty(
         device: Device that array will live on
         requires_grad: Whether the array will be tracked for back propagation
         pinned: Whether the array uses pinned host memory (only applicable to CPU arrays)
+        retain_grad: Whether to preserve gradients during backward instead of zeroing after read
 
     Returns:
         A warp.array object representing the allocation
@@ -6743,11 +9405,32 @@ def empty(
     if shape is None:
         shape = 0
 
-    return warp.array(shape=shape, dtype=dtype, device=device, requires_grad=requires_grad, pinned=pinned, **kwargs)
+    arr = warp.array(
+        shape=shape,
+        dtype=dtype,
+        device=device,
+        requires_grad=requires_grad,
+        pinned=pinned,
+        retain_grad=retain_grad,
+        **kwargs,
+    )
+
+    # During APIC capture, register the region immediately so that subsequent
+    # operations (zero_(), fill_(), copy()) can be recorded in the byte stream.
+    # track_array marks the region transient if this array was allocated by the
+    # active capture (see array._init_new / APICapture.track_array).
+    if runtime._apic_capture is not None:
+        runtime._apic_capture.track_array(arr)
+
+    return arr
 
 
 def empty_like(
-    src: Array, device: DeviceLike = None, requires_grad: bool | None = None, pinned: bool | None = None
+    src: Array,
+    device: DeviceLike = None,
+    requires_grad: bool | None = None,
+    pinned: bool | None = None,
+    retain_grad: bool = False,
 ) -> warp.array:
     """Return an uninitialized array with the same type and dimension of another array.
 
@@ -6756,6 +9439,7 @@ def empty_like(
         device: The device where the new array will be created (defaults to src.device)
         requires_grad: Whether the array will be tracked for back propagation
         pinned: Whether the array uses pinned host memory (only applicable to CPU arrays)
+        retain_grad: Whether to preserve gradients during backward instead of zeroing after read
 
     Returns:
         A warp.array object representing the allocation
@@ -6776,7 +9460,14 @@ def empty_like(
         else:
             pinned = False
 
-    arr = empty(shape=src.shape, dtype=src.dtype, device=device, requires_grad=requires_grad, pinned=pinned)
+    arr = empty(
+        shape=src.shape,
+        dtype=src.dtype,
+        device=device,
+        requires_grad=requires_grad,
+        pinned=pinned,
+        retain_grad=retain_grad,
+    )
     return arr
 
 
@@ -6786,6 +9477,7 @@ def from_numpy(
     shape: Sequence[int] | None = None,
     device: DeviceLike | None = None,
     requires_grad: bool = False,
+    retain_grad: bool = False,
 ) -> warp.array:
     """Return a Warp array created from a NumPy array.
 
@@ -6795,6 +9487,7 @@ def from_numpy(
         shape: The shape of the Warp array.
         device: The device on which the Warp array will be constructed.
         requires_grad: Whether gradients will be tracked for this array.
+        retain_grad: Whether to preserve gradients during backward instead of zeroing after read
 
     Raises:
         RuntimeError: The data type of the NumPy array is not supported.
@@ -6818,7 +9511,265 @@ def from_numpy(
         shape=shape,
         device=device,
         requires_grad=requires_grad,
+        retain_grad=retain_grad,
     )
+
+
+def _get_array_allocator(value: warp.array) -> Allocator | None:
+    """Return the allocator backing ``value``, following Warp array views to their owner."""
+
+    while warp._src.types.is_array(value):
+        allocator = getattr(value, "_allocator", None)
+        if allocator is not None:
+            return allocator
+        value = getattr(value, "_ref", None)
+
+    return None
+
+
+def _get_array_memory_kind(value: warp.array) -> MemoryKind:
+    """Return observed memory kind for ``value``, following views to their owner."""
+
+    while warp._src.types.is_array(value):
+        ref = getattr(value, "_ref", None)
+        if ref is not None and warp._src.types.is_array(ref):
+            value = ref
+            continue
+
+        cached_memory_kind = getattr(value, "_memory_kind", None)
+        if cached_memory_kind is not None:
+            return cached_memory_kind
+
+        device = getattr(value, "device", None)
+        if device is None:
+            return MemoryKind.UNKNOWN
+
+        if device.is_cpu:
+            memory_kind = MemoryKind.PINNED if getattr(value, "pinned", False) else MemoryKind.HOST
+            value._memory_kind = memory_kind
+            return memory_kind
+
+        ptr = getattr(value, "ptr", None)
+        if ptr is None:
+            return MemoryKind.UNKNOWN
+
+        if device.is_cuda:
+            with device.context_guard:
+                native_kind = runtime.core.wp_cuda_pointer_get_memory_kind(device.context, ptr)
+            try:
+                memory_kind = MemoryKind(native_kind)
+            except ValueError:
+                memory_kind = MemoryKind.UNKNOWN
+            value._memory_kind = memory_kind
+            return memory_kind
+
+        return MemoryKind.UNKNOWN
+
+    return MemoryKind.UNKNOWN
+
+
+def can_access(device: DeviceLike, resource) -> bool:
+    """Return whether ``device`` can directly access ``resource``.
+
+    In this release, ``resource`` must be a concrete Warp array. The query uses the resource's observed memory kind
+    where available, including CUDA managed, CUDA device, CUDA mempool, and pinned host memory, and returns ``False``
+    when access cannot be verified.
+
+    Args:
+        device: The device that needs to access ``resource``.
+        resource: The resource to query. Concrete Warp array instances such as :class:`warp.array` and
+            :class:`warp.indexedarray` are currently supported.
+
+    Returns:
+        ``True`` if Warp can verify that ``device`` can directly access ``resource``, otherwise ``False``.
+
+    Raises:
+        TypeError: If ``resource`` is not a concrete Warp array.
+    """
+
+    device = runtime.get_device(device)
+
+    if not warp._src.types.is_array(resource) or getattr(resource, "device", None) is None:
+        raise TypeError("wp.can_access() only supports concrete Warp arrays in this release")
+
+    return _is_array_accessible_from_device(resource, device)
+
+
+def _is_array_accessible_from_device(value: warp.array, device: Device) -> bool:
+    """Return whether ``device`` can directly access ``value`` as a kernel argument."""
+
+    return _classify_array_access_from_device(value, device) == _ArrayAccessStatus.ACCESSIBLE
+
+
+def _classify_array_access_from_device(value: warp.array, device: Device) -> _ArrayAccessStatus:
+    """Classify whether ``device`` can directly access ``value`` as a kernel argument."""
+
+    access_status = _ArrayAccessStatus.ACCESSIBLE
+    for backing_array in _iter_array_access_backing_arrays(value):
+        backing_access_status = _classify_single_array_access_from_device(backing_array, device)
+        if backing_access_status == _ArrayAccessStatus.INACCESSIBLE:
+            return _ArrayAccessStatus.INACCESSIBLE
+        if backing_access_status == _ArrayAccessStatus.UNKNOWN:
+            access_status = _ArrayAccessStatus.UNKNOWN
+
+    return access_status
+
+
+def _iter_array_access_backing_arrays(value: warp.array):
+    """Yield every concrete array pointer that backs ``value`` as a kernel argument."""
+
+    if isinstance(value, warp.indexedarray) and value.data is not None:
+        yield value.data
+        for index_array in value.indices:
+            if index_array is not None:
+                yield index_array
+        return
+
+    yield value
+
+
+def _classify_single_array_access_from_device(value: warp.array, device: Device) -> _ArrayAccessStatus:
+    """Classify whether ``device`` can directly access one concrete array allocation."""
+
+    device = runtime.get_device(device)
+    value_device = value.device
+
+    if device.context == value_device.context:
+        return _ArrayAccessStatus.ACCESSIBLE
+
+    memory_kind = _get_array_memory_kind(value)
+
+    if device.is_cuda and value_device.is_cpu:
+        if value.pinned and device.is_uva:
+            return _ArrayAccessStatus.ACCESSIBLE
+        if device.is_cpu_memory_access_from_gpu_supported:
+            return _ArrayAccessStatus.ACCESSIBLE
+        return _ArrayAccessStatus.INACCESSIBLE
+
+    if device.is_cpu and value_device.is_cuda:
+        if memory_kind == MemoryKind.CUDA_MANAGED:
+            if (
+                value_device.is_concurrent_managed_access_supported
+                or value_device.is_gpu_memory_access_from_cpu_supported
+            ):
+                return _ArrayAccessStatus.ACCESSIBLE
+            return _ArrayAccessStatus.INACCESSIBLE
+        if memory_kind in (MemoryKind.CUDA_DEVICE, MemoryKind.CUDA_MEMPOOL):
+            return _ArrayAccessStatus.INACCESSIBLE
+
+        # Custom and externally wrapped CUDA allocations may use memory kinds
+        # that Warp cannot classify yet.
+        return _ArrayAccessStatus.UNKNOWN
+
+    if device.is_cuda and value_device.is_cuda:
+        if memory_kind == MemoryKind.CUDA_MANAGED:
+            if device.is_managed_memory_supported and value_device.is_managed_memory_supported:
+                return _ArrayAccessStatus.ACCESSIBLE
+            return _ArrayAccessStatus.INACCESSIBLE
+        if memory_kind == MemoryKind.CUDA_MEMPOOL:
+            allocator = _get_array_allocator(value)
+            if not isinstance(allocator, CudaMempoolAllocator):
+                # is_mempool_access_enabled() checks Warp's/default device pool. Externally wrapped or custom
+                # mempool pointers may come from another pool whose access flags Warp did not query.
+                return _ArrayAccessStatus.UNKNOWN
+            if is_mempool_access_enabled(value_device, device):
+                return _ArrayAccessStatus.ACCESSIBLE
+            return _ArrayAccessStatus.INACCESSIBLE
+        if memory_kind == MemoryKind.CUDA_DEVICE:
+            if is_peer_access_enabled(value_device, device):
+                return _ArrayAccessStatus.ACCESSIBLE
+            return _ArrayAccessStatus.INACCESSIBLE
+
+        # Unclassified memory kinds do not expose enough information for launch
+        # array access checks to choose the correct access API.
+        return _ArrayAccessStatus.UNKNOWN
+
+    return _ArrayAccessStatus.INACCESSIBLE
+
+
+def _format_array_memory_kind(value: warp.array) -> str:
+    kind_names = []
+    for backing_array in _iter_array_access_backing_arrays(value):
+        kind_name = _get_array_memory_kind(backing_array).name
+        if kind_name not in kind_names:
+            kind_names.append(kind_name)
+
+    if len(kind_names) == 1:
+        return f"memory_kind={kind_names[0]}"
+
+    return f"memory_kinds=[{', '.join(kind_names)}]"
+
+
+def _raise_launch_array_access_error(
+    kernel,
+    arg_name: str,
+    value: warp.array,
+    device: Device,
+    mode: warp.config.LaunchArrayAccessMode,
+) -> None:
+    memory_kind = _format_array_memory_kind(value)
+    if mode == warp.config.LaunchArrayAccessMode.STRICT:
+        # STRICT rejects any off-device array, even one the launch device could access.
+        raise RuntimeError(
+            f"Error launching kernel '{kernel.key}' on device='{device}': "
+            "warp.config.LaunchArrayAccessMode.STRICT requires every Warp array argument "
+            f"to be allocated on the launch device, but argument '{arg_name}' is on "
+            f"device={value.device} ({memory_kind}). Move the array to '{device}', or use "
+            "warp.config.LaunchArrayAccessMode.CHECKED to allow the launch when the launch "
+            "device can access this allocation."
+        )
+    else:
+        # CHECKED only reaches here once the array is classified as inaccessible.
+        raise RuntimeError(
+            f"Error launching kernel '{kernel.key}', trying to launch on device='{device}', "
+            f"but input array for argument '{arg_name}' is on device={value.device} ({memory_kind}), "
+            f"whose memory is not accessible or cannot be verified as accessible from "
+            f"'{device}'. Move the array to '{device}', enable the required peer/mempool/coherent access, "
+            f"or set warp.config.launch_array_access_mode = warp.config.LaunchArrayAccessMode.RELAXED "
+            f"only if this launch is valid for the hardware and memory kind."
+        )
+
+
+def _warn_unknown_launch_array_access(kernel, arg_name: str, value: warp.array, device: Device) -> None:
+    key = (kernel.key, arg_name, value.device.alias, device.alias)
+    if key in _launch_array_access_warnings_seen:
+        _launch_array_access_warnings_seen.move_to_end(key)
+        return
+
+    _launch_array_access_warnings_seen[key] = None
+    if len(_launch_array_access_warnings_seen) > _LAUNCH_ARRAY_ACCESS_WARNING_CACHE_SIZE:
+        _launch_array_access_warnings_seen.popitem(last=False)
+
+    log_warning(
+        f"warp.config.LaunchArrayAccessMode.CHECKED cannot verify cross-device access for kernel '{kernel.key}' "
+        f"argument '{arg_name}' from device={value.device} to launch device='{device}' "
+        f"({_format_array_memory_kind(value)}): Warp cannot verify access requirements for this memory kind or allocation. "
+        "The launch will proceed but may result in errors. Use warp.config.LaunchArrayAccessMode.STRICT to reject this launch, or "
+        "warp.config.LaunchArrayAccessMode.RELAXED to suppress this diagnostic.",
+        category=UserWarning,
+        stacklevel=3,
+    )
+
+
+def _validate_launch_array_access(kernel, arg_name: str, value: warp.array, device: Device) -> None:
+    mode = warp.config.launch_array_access_mode
+
+    if value.device == device:
+        return
+
+    if mode == warp.config.LaunchArrayAccessMode.STRICT:
+        _raise_launch_array_access_error(kernel, arg_name, value, device, mode)
+    elif mode == warp.config.LaunchArrayAccessMode.CHECKED:
+        access_status = _classify_array_access_from_device(value, device)
+        if access_status == _ArrayAccessStatus.INACCESSIBLE:
+            _raise_launch_array_access_error(kernel, arg_name, value, device, mode)
+        elif access_status == _ArrayAccessStatus.UNKNOWN:
+            _warn_unknown_launch_array_access(kernel, arg_name, value, device)
+        return
+    else:
+        raise ValueError(
+            f"warp.config.launch_array_access_mode must be a warp.config.LaunchArrayAccessMode value, got {mode!r}"
+        )
 
 
 def event_from_ipc_handle(handle, device: DeviceLike = None) -> Event:
@@ -6858,6 +9809,8 @@ def event_from_ipc_handle(handle, device: DeviceLike = None) -> Event:
 # given a kernel destination argument type and a value convert
 #  to a c-type that can be passed to a kernel
 def pack_arg(kernel, arg_type, arg_name, value, device, adjoint=False):
+    device = runtime.get_device(device)
+
     if warp._src.types.is_array(arg_type):
         if value is None:
             # allow for NULL arrays
@@ -6928,11 +9881,10 @@ def pack_arg(kernel, arg_type, arg_name, value, device, adjoint=False):
                     f"Error launching kernel '{kernel.key}', {adj}argument '{arg_name}' expects an array with {arg_type.ndim} dimension(s) but the passed array has {value.ndim} dimension(s)."
                 )
 
-            # check device
-            if value.device != device:
-                raise RuntimeError(
-                    f"Error launching kernel '{kernel.key}', trying to launch on device='{device}', but input array for argument '{arg_name}' is on device={value.device}."
-                )
+            # Optional diagnostic check for mixed-device launches. By default, array pointers are passed
+            # through and the hardware access rules determine whether the launch is valid.
+            if warp.config.launch_array_access_mode != warp.config.LaunchArrayAccessMode.RELAXED:
+                _validate_launch_array_access(kernel, arg_name, value, device)
 
             return value.__ctype__()
 
@@ -6985,15 +9937,23 @@ def pack_arg(kernel, arg_type, arg_name, value, device, adjoint=False):
         if warp._src.types.types_equal(type(value), arg_type):
             return value
         else:
-            # try constructing the required value from the argument (handles tuple / list, Gf.Vec3 case)
-            if warp._src.types.is_scalar(value):
-                warp._src.utils.warn(
-                    f"Implicit conversion from a scalar type to the composite type "
+            if isinstance(value, (bool, warp.bool, np.bool_, np.integer, np.floating)):
+                log_warning(
+                    f"Implicit conversion from a value of type `{type(value).__name__}` to the composite type "
                     f"`{type_str(arg_type)}` for kernel parameter '{arg_name}' is deprecated. "
-                    f"Use an explicit conversion, e.g.: `{type_str(arg_type)}(...)`.",
-                    DeprecationWarning,
+                    f"Construct the value explicitly, e.g.: `{type_str(arg_type)}(...)`.",
+                    category=DeprecationWarning,
                     stacklevel=4,
                 )
+                # Normalize values so transformations broadcast like the other composite types.
+                value = float(value) if isinstance(value, np.floating) else int(value)
+            elif value is not None and not hasattr(value, "__len__"):
+                raise RuntimeError(
+                    f"Error launching kernel '{kernel.key}', argument '{arg_name}' expects "
+                    f"{type_str(arg_type)} but got a single value of type {type(value).__name__}. "
+                    f"Construct the value explicitly, e.g.: {type_str(arg_type)}(...)."
+                )
+            # try constructing the required value from the argument (handles tuple / list, Gf.Vec3 case)
             try:
                 return arg_type(value)
             except Exception as e:
@@ -7039,6 +9999,8 @@ def pack_arg(kernel, arg_type, arg_name, value, device, adjoint=False):
             # try to pack as a scalar type
             if arg_type is warp._src.types.float16:
                 return arg_type._type_(warp._src.types.float_to_half_bits(value.value))
+            elif arg_type is warp._src.types.bfloat16:
+                return arg_type._type_(warp._src.types.float_to_bfloat16_bits(value.value))
             else:
                 return arg_type._type_(value.value)
         except Exception as e:
@@ -7055,14 +10017,74 @@ def pack_arg(kernel, arg_type, arg_name, value, device, adjoint=False):
             # try to pack as a scalar type
             if arg_type is warp._src.types.float16:
                 return arg_type._type_(warp._src.types.float_to_half_bits(value))
+            elif arg_type is warp._src.types.bfloat16:
+                return arg_type._type_(warp._src.types.float_to_bfloat16_bits(value))
             else:
                 return arg_type._type_(value)
         except Exception as e:
-            print(e)
             raise RuntimeError(
                 "Error launching kernel, unable to pack kernel parameter type "
                 f"{type(value)} for param {arg_name}, expected {arg_type}"
             ) from e
+
+
+def _build_cpu_args_structs(kernel, hooks, params, adjoint):
+    """Build the ArgsStruct (and AdjArgsStruct) for a CPU kernel launch.
+
+    Reuses the same struct-building logic as ``invoke()`` but returns the structs
+    instead of calling the kernel, so they can be passed to ``wp_cpu_launch_kernel``.
+    """
+    param_types = tuple(type(p) for p in params[1:])
+    cache_key = (param_types, adjoint)
+
+    cached = kernel._invoke_cache.get(cache_key)
+    if cached is not None:
+        if adjoint:
+            ArgsStruct, AdjArgsStruct, fields, adj_fields = cached
+        else:
+            ArgsStruct, fields = cached
+
+        args = ArgsStruct()
+        for i, field in enumerate(fields):
+            setattr(args, field[0], params[1 + i])
+
+        if not adjoint:
+            return args, None
+
+        adj_args = AdjArgsStruct()
+        for i, field in enumerate(adj_fields):
+            setattr(adj_args, field[0], params[1 + len(fields) + i])
+        return args, adj_args
+
+    # Slow path: build struct types and cache
+    fields = []
+    for i in range(len(kernel.adj.args)):
+        arg_name = kernel.adj.args[i].label
+        field = (arg_name, type(params[1 + i]))
+        fields.append(field)
+
+    ArgsStruct = type("ArgsStruct", (ctypes.Structure,), {"_fields_": fields})
+    args = ArgsStruct()
+    for i, field in enumerate(fields):
+        setattr(args, field[0], params[1 + i])
+
+    if not adjoint:
+        kernel._invoke_cache[cache_key] = (ArgsStruct, fields)
+        return args, None
+
+    adj_fields = []
+    for i in range(len(kernel.adj.args)):
+        arg_name = kernel.adj.args[i].label
+        field = (arg_name, type(params[1 + len(fields) + i]))
+        adj_fields.append(field)
+
+    AdjArgsStruct = type("AdjArgsStruct", (ctypes.Structure,), {"_fields_": adj_fields})
+    adj_args = AdjArgsStruct()
+    for i, field in enumerate(adj_fields):
+        setattr(adj_args, field[0], params[1 + len(fields) + i])
+
+    kernel._invoke_cache[cache_key] = (ArgsStruct, AdjArgsStruct, fields, adj_fields)
+    return args, adj_args
 
 
 # invoke a CPU kernel by passing the parameters as a ctypes structure
@@ -7084,12 +10106,12 @@ def invoke(kernel, hooks, params: Sequence[Any], adjoint: bool):
             setattr(args, field[0], params[1 + i])
 
         if not adjoint:
-            hooks.forward(params[0], ctypes.byref(args))
+            hooks.forward(ctypes.byref(params[0]), ctypes.byref(args))
         else:
             adj_args = AdjArgsStruct()
             for i, field in enumerate(adj_fields):
                 setattr(adj_args, field[0], params[1 + len(fields) + i])
-            hooks.backward(params[0], ctypes.byref(args), ctypes.byref(adj_args))
+            hooks.backward(ctypes.byref(params[0]), ctypes.byref(args), ctypes.byref(adj_args))
         return
 
     # Slow path: build struct types and cache them
@@ -7108,7 +10130,7 @@ def invoke(kernel, hooks, params: Sequence[Any], adjoint: bool):
 
     if not adjoint:
         kernel._invoke_cache[cache_key] = (ArgsStruct, fields)
-        hooks.forward(params[0], ctypes.byref(args))
+        hooks.forward(ctypes.byref(params[0]), ctypes.byref(args))
 
     # for adjoint kernels the adjoint arguments are passed through a second struct
     else:
@@ -7127,7 +10149,36 @@ def invoke(kernel, hooks, params: Sequence[Any], adjoint: bool):
             setattr(adj_args, name, params[1 + len(fields) + i])
 
         kernel._invoke_cache[cache_key] = (ArgsStruct, AdjArgsStruct, fields, adj_fields)
-        hooks.backward(params[0], ctypes.byref(args), ctypes.byref(adj_args))
+        hooks.backward(ctypes.byref(params[0]), ctypes.byref(args), ctypes.byref(adj_args))
+
+
+def _build_cuda_kernel_params(params: Sequence[Any]):
+    kernel_args = [ctypes.c_void_p(ctypes.addressof(x)) for x in params]
+    return (ctypes.c_void_p * len(kernel_args))(*kernel_args)
+
+
+def _raise_cuda_launch_error(kernel: Kernel, device: Device, hooks: KernelHooks, adjoint: bool) -> None:
+    """Raise a RuntimeError describing a failed CUDA kernel launch.
+
+    Call only on the failure path (``if wp_cuda_launch_kernel(...):``) so the
+    success path -- the overwhelming majority of launches -- never enters this
+    function. The seven call sites must keep the launch+raise inlined and in sync.
+
+    A kernel whose dynamic shared memory could not be configured fails every launch, since
+    the same byte count goes to ``cuLaunchKernel``. The load-time warning fires only once
+    because hooks are cached, so this is the only diagnostic from the second launch onward.
+    """
+    direction = "backward" if adjoint else "forward"
+    shortfall = hooks.backward_smem_shortfall if adjoint else hooks.forward_smem_shortfall
+    if shortfall is not None:
+        raise RuntimeError(
+            f"Error launching kernel: {kernel.key} on device {device}: the {direction} kernel requests "
+            f"{hooks.backward_smem_bytes if adjoint else hooks.forward_smem_bytes} bytes of dynamic shared "
+            f"memory, {shortfall}. {_SMEM_MITIGATION_MSG}"
+        )
+
+    err = runtime.get_error_string()
+    raise RuntimeError(f"Error launching kernel: {kernel.key} on device {device}: {err}")
 
 
 class Launch:
@@ -7144,10 +10195,12 @@ class Launch:
         hooks: KernelHooks | None = None,
         params: Sequence[Any] | None = None,
         params_addr: Sequence[ctypes.c_void_p] | None = None,
-        bounds: launch_bounds_t | None = None,
+        bounds: LaunchBounds | None = None,
         max_blocks: int = 0,
         block_dim: int = 256,
         adjoint: bool = False,
+        fwd_args: list[Any] | None = None,
+        adj_args: list[Any] | None = None,
     ):
         # retain the module executable so it doesn't get unloaded
         self.module_exec = kernel.module.load(device, block_dim)
@@ -7158,9 +10211,14 @@ class Launch:
         if not hooks:
             hooks = self.module_exec.get_kernel_hooks(kernel)
 
-        # if not specified set a zero bound
+        # if not specified set a zero bound sized to match the compiled kernel
         if not bounds:
-            bounds = launch_bounds_t(0)
+            bounds = launch_bounds_t((0,) * kernel.adj.kernel_dim)
+
+        # cluster_dim is resolved and cached on the hooks at load time; the only
+        # per-launch cluster work is the alignment guards, which short-circuit
+        # for the common unclustered case.
+        _validate_cluster_launch(hooks.cluster_dim, bounds.size, block_dim, max_blocks)
 
         # if not specified then build a list of default value params for args
         if not params:
@@ -7173,6 +10231,9 @@ class Launch:
                     params.append(a.type.__ctype__())
                 elif isinstance(a.type, warp._src.codegen.Struct):
                     params.append(a.type().__ctype__())
+                elif warp._src.types.type_is_composite(a.type):
+                    # composite types cannot be built from a single value implicitly
+                    params.append(a.type(0))
                 else:
                     params.append(pack_arg(kernel, a.type, a.label, 0, device, False))
 
@@ -7183,15 +10244,15 @@ class Launch:
                         params.append(a.type.__ctype__())
                     elif isinstance(a.type, warp._src.codegen.Struct):
                         params.append(a.type().__ctype__())
+                    elif warp._src.types.type_is_composite(a.type):
+                        # composite types cannot be built from a single value implicitly
+                        params.append(a.type(0))
                     else:
                         # For primitive types in adjoint mode, initialize with 0
                         params.append(pack_arg(kernel, a.type, a.label, 0, device, True))
 
             # Create array of parameter addresses
-            kernel_args = [ctypes.c_void_p(ctypes.addressof(x)) for x in params]
-            kernel_params = (ctypes.c_void_p * len(kernel_args))(*kernel_args)
-
-            params_addr = kernel_params
+            params_addr = _build_cuda_kernel_params(params)
 
         self.kernel = kernel
         self.hooks = hooks
@@ -7202,7 +10263,7 @@ class Launch:
         This should not be changed after the launch object is created.
         """
 
-        self.bounds: launch_bounds_t = bounds
+        self.bounds: LaunchBounds = bounds
         """The launch bounds. Update with :meth:`set_dim`."""
 
         self.max_blocks: int = max_blocks
@@ -7211,16 +10272,57 @@ class Launch:
         self.block_dim: int = block_dim
         """The number of threads per block."""
 
+        self.cluster_dim: int = hooks.cluster_dim
+        """The number of CUDA thread blocks per Thread Block Cluster."""
+
         self.adjoint: bool = adjoint
         """Whether to run the adjoint kernel instead of the forward kernel."""
+
+        self.grid_stride: bool = kernel.grid_stride
+        """Whether the kernel uses a grid-stride loop (vs the lean 3D launch). Selects the grid shape."""
+
+        # Original (unpacked) kernel arguments, retained so that replaying this
+        # launch under an active APIC CPU capture can record an
+        # APIC_OP_KERNEL_LAUNCH op (build_launch_info needs the warp.array
+        # objects to emit data-pointer relocations). None when the launch was
+        # built without explicit args (e.g. the default-params path); such a
+        # launch falls back to direct execution and is not APIC-recordable.
+        self.fwd_args = fwd_args
+        self.adj_args = adj_args
 
     def set_dim(self, dim: int | list[int] | tuple[int, ...]):
         """Set the launch dimensions.
 
         Args:
             dim: The dimensions of the launch.
+
+        Raises:
+            RuntimeError: If the kernel is not grid-stride and the new dimensions exceed the lean 3D
+                grid capacity (~7e16 work items). Decorate the kernel with
+                ``@wp.kernel(grid_stride=True)`` to support launch dimensions this large.
         """
-        self.bounds = launch_bounds_t(dim)
+        new_bounds = _build_launch_bounds(dim, self.kernel.adj.kernel_dim)
+
+        # Guard the impossible lean-grid overflow so a resize fails clearly instead of silently
+        # dropping work items (matching wp.launch()).
+        if not self.device.is_cpu and not self.grid_stride:
+            max_lean_blocks = _lean_grid_max_blocks(self.block_dim)
+            if _cuda_grid_blocks(new_bounds.size, self.block_dim) > max_lean_blocks:
+                raise RuntimeError(
+                    f"Kernel '{self.kernel.key}' set_dim() requires dim.size={new_bounds.size} "
+                    f"(block_dim={self.block_dim}), exceeding the lean 3D grid capacity of "
+                    f"{max_lean_blocks * (self.block_dim if self.block_dim > 0 else 256)} work items. "
+                    f"Decorate the kernel with @wp.kernel(grid_stride=True) to launch dimensions this large."
+                )
+
+        self.bounds = new_bounds
+
+        # Re-validate cluster alignment for the new shape: the constructor checked
+        # the original dim, but a relaunch with a misaligned dim would otherwise
+        # only be caught by the native backstop as an opaque CUDA error. This is
+        # off the hot replay path (launch() does not re-validate) and short-
+        # circuits for the common unclustered case.
+        _validate_cluster_launch(self.cluster_dim, self.bounds.size, self.block_dim, self.max_blocks)
 
         # launch bounds always at index 0
         self.params[0] = self.bounds
@@ -7252,23 +10354,53 @@ class Launch:
         if self.params_addr:
             self.params_addr[params_index] = ctypes.c_void_p(ctypes.addressof(carg))
 
-    def set_param_at_index_from_ctype(self, index: int, value: ctypes.Structure | int | float):
+        # Keep the retained original args in sync with the packed params. Under an
+        # APIC capture, build_launch_info derives data-pointer relocations from the
+        # unpacked fwd_args/adj_args (warp.array objects), so leaving them stale
+        # would replay the original array and silently ignore this update.
+        if adjoint:
+            if self.adj_args is not None:
+                self.adj_args[index] = value
+        elif self.fwd_args is not None:
+            self.fwd_args[index] = value
+
+    def set_param_at_index_from_ctype(self, index: int, value: ctypes.Structure | int | float, adjoint: bool = False):
         """Set a kernel parameter at an index without any type conversion.
 
         Args:
             index: The index of the param to set.
             value: The value to set the param to.
+            adjoint: If ``True``, target the adjoint half of the param packet.
+
+        Note:
+            This method does not perform warp-level type conversion, so it should not be
+            used on array-typed parameters during CPU graph capture. APIC relocation
+            metadata requires the original ``warp.array`` objects stored in ``fwd_args``
+            to track region IDs; passing a raw ctype struct bypasses that. Use
+            ``set_param_at_index()`` instead when a CPU graph capture is active.
         """
+        if adjoint:
+            params_index = index + len(self.kernel.adj.args) + 1
+        else:
+            params_index = index + 1
+
         if isinstance(value, ctypes.Structure):
             # not sure how to directly assign struct->struct without reallocating using ctypes
-            self.params[index + 1] = value
+            self.params[params_index] = value
 
             # for CUDA kernels we need to update the address to each arg
             if self.params_addr:
-                self.params_addr[index + 1] = ctypes.c_void_p(ctypes.addressof(value))
+                self.params_addr[params_index] = ctypes.c_void_p(ctypes.addressof(value))
 
         else:
-            self.params[index + 1].__init__(value)
+            self.params[params_index].__init__(value)
+
+        # Keep fwd_args in sync so _apic_record_cpu() does not see a stale warp
+        # array from a prior set_param_at_index() call. For non-array parameters
+        # this is a no-op with respect to APIC (the relocation walker ignores
+        # original_value for scalars and structs that contain no array fields).
+        if self.fwd_args is not None:
+            self.fwd_args[index] = value
 
     def set_param_by_name(self, name: str, value: Any, adjoint: bool = False):
         """Set a kernel parameter by argument name.
@@ -7315,14 +10447,70 @@ class Launch:
         for i, v in enumerate(values):
             self.set_param_at_index_from_ctype(i, v)
 
+    def _apic_record_cpu(self) -> None:
+        """Record this launch as an APIC_OP_KERNEL_LAUNCH during a CPU capture.
+
+        Mirrors the recording branch of ``wp.launch`` for CPU: builds the
+        per-launch ``APICLaunchInfo`` from the current (possibly
+        ``set_param_at_index``-updated) ``params`` plus the retained
+        ``fwd_args`` and routes through ``wp_cpu_launch_kernel`` so the launch
+        enters the byte stream and replays. Calling the kernel hook directly
+        (``invoke``) is invisible to the byte stream and would be dropped on
+        replay.
+        """
+        apic_capture = runtime._apic_capture
+        if runtime._apic_graph is not None:
+            runtime._apic_graph._retain_module_exec(self.module_exec)
+        args_struct, adj_args_struct = _build_cpu_args_structs(self.kernel, self.hooks, self.params, self.adjoint)
+        apic_info = apic_capture.build_launch_info(
+            self.kernel,
+            self.module_exec,
+            self.hooks,
+            self.params,
+            self.fwd_args,
+            self.adjoint,
+            adj_args=self.adj_args if self.adjoint else None,
+        )
+        func = self.hooks.backward if self.adjoint else self.hooks.forward
+        key_str = self.kernel.key if isinstance(self.kernel.key, str) else self.kernel.key.decode("utf-8")
+        module_hash_str = apic_capture._hash_to_str(self.module_exec.module_hash)
+        runtime.core.wp_apic_register_cpu_kernel(
+            apic_capture.apic_state,
+            key_str.encode("utf-8"),
+            module_hash_str.encode("utf-8"),
+            ctypes.cast(self.hooks.forward, ctypes.c_void_p) if self.hooks.forward else None,
+            ctypes.cast(self.hooks.backward, ctypes.c_void_p) if self.hooks.backward else None,
+        )
+        runtime.core.wp_cpu_launch_kernel(
+            ctypes.cast(func, ctypes.c_void_p),
+            ctypes.byref(self.bounds),
+            ctypes.byref(args_struct) if args_struct is not None else None,
+            ctypes.byref(adj_args_struct) if adj_args_struct is not None else None,
+            ctypes.byref(apic_info),
+        )
+
     def launch(self, stream: Stream | None = None) -> None:
         """Launch the kernel.
 
         Args:
             stream: The stream to launch on.
         """
+        apic_capture = _get_apic_capture_for_device(self.device)
         if self.device.is_cpu:
-            invoke(self.kernel, self.hooks, self.params, self.adjoint)
+            if apic_capture is not None:
+                # Under an active APIC CPU capture, record the launch so it
+                # replays from the byte stream. fwd_args is required to emit
+                # data-pointer relocations; raise rather than silently skipping
+                # the record and falling through to a non-captured invoke().
+                if self.fwd_args is None:
+                    raise RuntimeError(
+                        "Cannot record kernel launch under CPU APIC capture: "
+                        "retained argument list is unavailable. "
+                        "Use wp.launch() to create a capturable launch command."
+                    )
+                self._apic_record_cpu()
+            else:
+                invoke(self.kernel, self.hooks, self.params, self.adjoint)
         else:
             if stream is None:
                 stream = self.device.stream
@@ -7333,30 +10521,174 @@ class Launch:
                 capture_id = runtime.core.wp_cuda_stream_get_capture_id(stream.cuda_stream)
                 graph = runtime.captures.get(capture_id)
                 if graph is not None:
-                    graph.retain_module_exec(self.module_exec)
+                    graph._retain_module_exec(self.module_exec)
+
+            # Under an active CUDA APIC capture, record this reusable launch into
+            # the byte stream (mirrors _apic_record_cpu) so it replays on the CUDA
+            # byte-stream path; the live launch still issues onto the captured
+            # stream (record-and-execute). fwd_args is required to emit
+            # data-pointer relocations; when it is unavailable the launch falls
+            # back to a non-recorded execution.
+            apic_info = None
+            apic_info_ptr = None
+            if apic_capture is not None and self.fwd_args is not None:
+                apic_info = apic_capture.build_launch_info(
+                    self.kernel,
+                    self.module_exec,
+                    self.hooks,
+                    self.params,
+                    self.fwd_args,
+                    self.adjoint,
+                    adj_args=self.adj_args if self.adjoint else None,
+                )
+                apic_info_ptr = ctypes.byref(apic_info)
 
             if self.adjoint:
-                runtime.core.wp_cuda_launch_kernel(
+                if runtime.core.wp_cuda_launch_kernel(
                     self.device.context,
                     self.hooks.backward,
                     self.bounds.size,
                     self.max_blocks,
                     self.block_dim,
+                    int(self.grid_stride),
+                    self.cluster_dim,
                     self.hooks.backward_smem_bytes,
                     self.params_addr,
                     stream.cuda_stream,
-                )
+                    apic_info_ptr,
+                ):
+                    _raise_cuda_launch_error(self.kernel, self.device, self.hooks, True)
             else:
-                runtime.core.wp_cuda_launch_kernel(
+                if runtime.core.wp_cuda_launch_kernel(
                     self.device.context,
                     self.hooks.forward,
                     self.bounds.size,
                     self.max_blocks,
                     self.block_dim,
+                    int(self.grid_stride),
+                    self.cluster_dim,
                     self.hooks.forward_smem_bytes,
                     self.params_addr,
                     stream.cuda_stream,
-                )
+                    apic_info_ptr,
+                ):
+                    _raise_cuda_launch_error(self.kernel, self.device, self.hooks, False)
+
+
+def _cuda_grid_blocks(total_dim_size: int, block_dim: int) -> int:
+    """Number of thread blocks a launch of ``total_dim_size`` threads needs at ``block_dim``.
+
+    ``block_dim`` is clamped to 256 when non-positive, matching the native launcher, so the count
+    reflects the grid the kernel is actually launched with. Compared against
+    :func:`_lean_grid_max_blocks` to detect a launch exceeding even the lean 3D grid.
+    """
+    if block_dim <= 0:
+        block_dim = 256
+    return (total_dim_size + block_dim - 1) // block_dim
+
+
+def _lean_grid_max_blocks(block_dim: int) -> int:
+    """Max blocks the lean (grid_stride=False) grid can address: ``(2**24 // block_dim) * 65535**2``,
+    i.e. ~2**24 * 65535**2 ≈ 7.2e16 work items -- far beyond any real launch. launch()/set_dim() raise
+    above this rather than silently drop the overflow threads. ``block_dim`` clamps to 256 to match the
+    launcher.
+    """
+    if block_dim <= 0:
+        block_dim = 256
+    return ((1 << 24) // block_dim) * 65535 * 65535
+
+
+def _canonicalize_dim(dim: int | Sequence[int]) -> tuple[int, ...]:
+    """Convert a launch dimension into a tuple of Python integers.
+
+    ``dim`` may be a scalar integer-like object or any iterable of integer-like
+    extents. Values that are not already ``int`` are converted with
+    ``operator.index()`` so objects such as NumPy integer scalars are accepted
+    while non-integral values fail with the standard indexing error.
+
+    Args:
+        dim: Scalar or sequence describing the launch extents.
+
+    Returns:
+        A tuple containing one extent per launch dimension.
+    """
+    if isinstance(dim, int):
+        return (dim,)
+
+    if isinstance(dim, tuple):
+        if all(isinstance(extent, int) for extent in dim):
+            return dim
+        return tuple(operator.index(extent) for extent in dim)
+
+    try:
+        iterator = iter(dim)
+    except TypeError:
+        return (operator.index(dim),)
+
+    return tuple(extent if isinstance(extent, int) else operator.index(extent) for extent in iterator)
+
+
+def _validate_launch_dim(dim: tuple[int, ...]) -> None:
+    if len(dim) > LAUNCH_MAX_DIMS:
+        raise ValueError(f"Launch dimensions must have at most {LAUNCH_MAX_DIMS} dimensions")
+
+
+def _normalize_launch_dim(dim: int | Sequence[int]) -> tuple[tuple[int, ...], int]:
+    """Validate launch dimensions and compute the total thread count.
+
+    This is the common normalization path for kernel launches and recorded
+    launch bounds. It first canonicalizes ``dim`` to a tuple, verifies that the
+    number of dimensions fits Warp's launch limit, rejects negative extents, and
+    multiplies the extents to produce the total number of launched threads.
+
+    Args:
+        dim: Scalar or sequence describing the launch extents.
+
+    Returns:
+        A tuple containing the normalized launch extents and their product.
+
+    Raises:
+        ValueError: If too many dimensions are provided or any extent is
+            negative.
+    """
+    dim = _canonicalize_dim(dim)
+    _validate_launch_dim(dim)
+
+    total = 1
+    for extent in dim:
+        if extent < 0:
+            raise ValueError("Launch dimensions must be non-negative")
+        total *= extent
+
+    return dim, total
+
+
+def _build_launch_bounds_from_tuple(dim: tuple[int, ...], kernel_dim: int) -> LaunchBounds:
+    """Build launch bounds while preserving legacy ``wp.tid()`` aliasing.
+
+    Missing trailing dimensions are padded with 1. Extra trailing dimensions
+    are folded into ``coord_mult`` so those threads share the same coordinate
+    tuple, matching the legacy non-templated launch-bounds behavior.
+    """
+    padded = dim + (1,) * max(0, kernel_dim - len(dim))
+    kept = padded[:kernel_dim]
+    extras = padded[kernel_dim:]
+
+    bounds = launch_bounds_t(kept)
+    if extras:
+        coord_mult = 1
+        for extent in extras:
+            coord_mult *= extent
+
+        bounds.coord_mult = coord_mult
+        bounds.size *= coord_mult
+
+    return bounds
+
+
+def _build_launch_bounds(dim: int | Sequence[int], kernel_dim: int) -> LaunchBounds:
+    dim, _ = _normalize_launch_dim(dim)
+    return _build_launch_bounds_from_tuple(dim, kernel_dim)
 
 
 def launch(
@@ -7378,6 +10710,18 @@ def launch(
 
     Kernel launches are asynchronous with respect to the calling Python thread.
 
+    The default ``wp.config.LaunchArrayAccessMode.RELAXED`` mode does not check
+    whether array arguments are accessible from the launch device. Cross-device
+    access depends on the access direction, memory kind, and system
+    capabilities. An inaccessible array may cause a segmentation fault in a
+    CPU kernel or a CUDA illegal memory access. Set
+    :attr:`warp.config.launch_array_access_mode` to
+    ``wp.config.LaunchArrayAccessMode.CHECKED`` to detect known-invalid
+    accesses before launch. Use ``wp.config.LaunchArrayAccessMode.STRICT`` to
+    require every Warp array argument to be allocated on the launch device,
+    including cross-device allocations the hardware could access. See
+    :ref:`launch_array_access_checks` for details and limitations.
+
     Args:
         kernel: The name of a Warp kernel function, decorated with the :func:`@wp.kernel <warp.kernel>` decorator
         dim: The number of threads to launch the kernel, can be an integer or a
@@ -7395,8 +10739,10 @@ def launch(
           object. The launch will not occur until the user calls
           :meth:`Launch.launch()`.
         max_blocks: The maximum number of CUDA thread blocks to use.
-          Only has an effect for CUDA kernel launches.
-          If negative or zero, the maximum hardware value will be used.
+          Requires a grid-stride loop, which is the default. Launching a
+          kernel that opted into the lean launch path with
+          ``@wp.kernel(grid_stride=False)`` and ``max_blocks > 0`` raises
+          a ``RuntimeError``.
         block_dim: The number of threads per block (always 1 for "cpu" devices).
     """
 
@@ -7410,6 +10756,8 @@ def launch(
 
     if device == "cpu":
         block_dim = 1
+    elif block_dim <= 0:
+        block_dim = 256
 
     # check function is a Kernel
     if not isinstance(kernel, Kernel):
@@ -7417,24 +10765,11 @@ def launch(
 
     # debugging aid
     if warp.config.print_launches:
-        print(f"kernel: {kernel.key} dim: {dim} inputs: {inputs} outputs: {outputs} device: {device}")
+        get_logger().info(f"kernel: {kernel.key} dim: {dim} inputs: {inputs} outputs: {outputs} device: {device}")
 
-    # construct launch bounds
-    bounds = launch_bounds_t(dim)
+    dim, total_dim_size = _normalize_launch_dim(dim)
 
-    if bounds.size > 0:
-        # first param is the number of threads
-        params = []
-        params.append(bounds)
-
-        # converts arguments to kernel's expected ctypes and packs into params
-        def pack_args(args, params, adjoint=False):
-            for i, a in enumerate(args):
-                arg_type = kernel.adj.args[i].type
-                arg_name = kernel.adj.args[i].label
-
-                params.append(pack_arg(kernel, arg_type, arg_name, a, device, adjoint))
-
+    if total_dim_size > 0:
         fwd_args = []
         fwd_args.extend(inputs)
         fwd_args.extend(outputs)
@@ -7453,22 +10788,43 @@ def launch(
             fwd_types = kernel.infer_argument_types(fwd_args)
             kernel = kernel.add_overload(fwd_types)
 
-        # For unique module kernels, reset skip_build to allow compilation attempts on different devices.
-        # Even though a Module compiles separately for each device (stored in Module.execs),
-        # the skip_build flag is on the Adjoint which is shared across devices.
-        # A failure on one device shouldn't prevent compilation attempts on other devices.
-        if kernel.is_unique_module:
-            kernel.adj.skip_build = False
-
         # delay load modules, including new overload if needed
-        try:
-            module_exec = kernel.module.load(device, block_dim)
-        except Exception:
-            kernel.adj.skip_build = True
-            raise
+        module_exec = kernel.module.load(device, block_dim)
 
         if not module_exec:
             return
+
+        if not kernel.grid_stride and not device.is_cpu:
+            if max_blocks > 0:
+                raise RuntimeError(
+                    f"Kernel '{kernel.key}' was launched with max_blocks={max_blocks}, but it was compiled "
+                    f"without a grid-stride loop (grid_stride=False); capping the block count requires a "
+                    f"grid-stride loop. Opt the kernel into grid-stride via @wp.kernel(grid_stride=True), the "
+                    f'"default_grid_stride" module option, or wp.config.default_grid_stride=True; or drop '
+                    f"max_blocks."
+                )
+
+            # Fail clearly on the (practically unreachable) lean-grid overflow instead of dropping threads.
+            max_lean_blocks = _lean_grid_max_blocks(block_dim)
+            if _cuda_grid_blocks(total_dim_size, block_dim) > max_lean_blocks:
+                raise RuntimeError(
+                    f"Kernel '{kernel.key}' was launched with dim.size={total_dim_size} (block_dim={block_dim}), "
+                    f"exceeding the lean 3D grid capacity of {max_lean_blocks * block_dim} work items. Use "
+                    f"@wp.kernel(grid_stride=True) to launch dimensions this large."
+                )
+
+        bounds = _build_launch_bounds_from_tuple(dim, kernel.adj.kernel_dim)
+
+        # first param is the number of threads
+        params = [bounds]
+
+        # converts arguments to kernel's expected ctypes and packs into params
+        def pack_args(args, params, adjoint=False):
+            for i, a in enumerate(args):
+                arg_type = kernel.adj.args[i].type
+                arg_name = kernel.adj.args[i].label
+
+                params.append(pack_arg(kernel, arg_type, arg_name, a, device, adjoint))
 
         # late bind
         hooks = module_exec.get_kernel_hooks(kernel)
@@ -7476,8 +10832,62 @@ def launch(
         pack_args(fwd_args, params, adjoint=False)
         pack_args(adj_args, params, adjoint=True)
 
+        # Deterministic mode: redirect to the launcher that supplies the hidden
+        # deterministic buffers. Backward kernels use the same path so generated
+        # tape adjoints can reduce gradient atomics in a fixed order.
+        det_meta = hooks.det_launch_meta
+        counter_replay_targets = getattr(det_meta, "counter_replay_targets", ())
+        if adjoint and det_meta is not None and det_meta.needs_deterministic and counter_replay_targets:
+            target_names = ", ".join(target.target_label for target in counter_replay_targets)
+            raise RuntimeError(
+                "Deterministic mode does not support generated backward replay of consumed-return counter atomics "
+                f"in kernel '{kernel.key}' for target(s): {target_names}. Store and replay the slot mapping "
+                "explicitly with @wp.func_replay, mark the kernel with enable_backward=False if it is not "
+                "differentiable, or disable deterministic mode for this kernel."
+            )
+        if det_meta is not None and det_meta.needs_deterministic and device.is_cuda:
+            from warp._src.deterministic import create_deterministic_launch, launch_deterministic  # noqa: PLC0415
+
+            launch_hook = hooks.backward if adjoint else hooks.forward
+            launch_kind = "backward" if adjoint else "forward"
+            if launch_hook is None:
+                raise RuntimeError(
+                    f"Failed to find {launch_kind} kernel '{kernel.key}' from module '{kernel.module.name}' for device '{device}'"
+                )
+            if stream is None:
+                stream = device.stream
+            if record_cmd:
+                return create_deterministic_launch(
+                    kernel=kernel,
+                    device=device,
+                    det_meta=det_meta,
+                    fwd_args=fwd_args,
+                    adj_args=adj_args,
+                    hooks=hooks,
+                    params=params,
+                    bounds=bounds,
+                    max_blocks=max_blocks,
+                    block_dim=block_dim,
+                    adjoint=adjoint,
+                )
+            launch_deterministic(
+                kernel,
+                hooks,
+                params,
+                bounds,
+                device,
+                stream,
+                max_blocks,
+                block_dim,
+                det_meta,
+                fwd_args,
+                adj_args=adj_args,
+                adjoint=adjoint,
+                module_exec=module_exec,
+            )
+
         # run kernel
-        if device.is_cpu:
+        elif device.is_cpu:
             if adjoint:
                 if hooks.backward is None:
                     raise RuntimeError(
@@ -7500,14 +10910,64 @@ def launch(
                     device=device,
                     block_dim=block_dim,
                     adjoint=adjoint,
+                    fwd_args=fwd_args,
+                    adj_args=adj_args,
                 )
                 return launch
 
-            invoke(kernel, hooks, params, adjoint)
+            # Record into the APIC byte stream only when a CPU APIC capture
+            # targets this device. runtime._apic_capture is global, so guard on
+            # the capture's device (mirrors the CUDA launch paths below); a CPU
+            # launch during an unrelated CUDA capture must execute normally.
+            apic_capture = _get_apic_capture_for_device(device)
+            if apic_capture is not None:
+                # Retain the module_exec on the graph so its LLVM shared object
+                # (and therefore the kernel function pointers stored in
+                # APICCPUKernel) stays alive until the graph is destroyed.
+                if runtime._apic_graph is not None:
+                    runtime._apic_graph._retain_module_exec(module_exec)
+                # Build ArgsStruct and route through C++ for execution + recording
+                args_struct, adj_args_struct = _build_cpu_args_structs(kernel, hooks, params, adjoint)
+                apic_info = apic_capture.build_launch_info(
+                    kernel,
+                    module_exec,
+                    hooks,
+                    params,
+                    fwd_args,
+                    adjoint,
+                    adj_args=adj_args if adjoint else None,
+                )
+                func = hooks.backward if adjoint else hooks.forward
+                # Register kernel function pointer for byte-stream replay
+                key_str = kernel.key if isinstance(kernel.key, str) else kernel.key.decode("utf-8")
+                module_hash_str = apic_capture._hash_to_str(module_exec.module_hash)
+                runtime.core.wp_apic_register_cpu_kernel(
+                    apic_capture.apic_state,
+                    key_str.encode("utf-8"),
+                    module_hash_str.encode("utf-8"),
+                    ctypes.cast(hooks.forward, ctypes.c_void_p) if hooks.forward else None,
+                    ctypes.cast(hooks.backward, ctypes.c_void_p) if hooks.backward else None,
+                )
+                runtime.core.wp_cpu_launch_kernel(
+                    ctypes.cast(func, ctypes.c_void_p),
+                    ctypes.byref(bounds),
+                    ctypes.byref(args_struct) if args_struct is not None else None,
+                    ctypes.byref(adj_args_struct) if adj_args_struct is not None else None,
+                    ctypes.byref(apic_info),
+                )
+            else:
+                invoke(kernel, hooks, params, adjoint)
 
         else:
             kernel_args = [ctypes.c_void_p(ctypes.addressof(x)) for x in params]
             kernel_params = (ctypes.c_void_p * len(kernel_args))(*kernel_args)
+
+            # cluster_dim is resolved and cached on the hooks at load time; the
+            # only per-launch cluster work is the alignment guards, which
+            # short-circuit for the common unclustered case. Kept on the CUDA
+            # path so CPU launches pay nothing for a CUDA-only feature.
+            cluster_dim = hooks.cluster_dim
+            _validate_cluster_launch(cluster_dim, bounds.size, block_dim, max_blocks)
 
             if stream is None:
                 stream = device.stream
@@ -7518,7 +10978,7 @@ def launch(
                 capture_id = runtime.core.wp_cuda_stream_get_capture_id(stream.cuda_stream)
                 graph = runtime.captures.get(capture_id)
                 if graph is not None:
-                    graph.retain_module_exec(module_exec)
+                    graph._retain_module_exec(module_exec)
 
             if adjoint:
                 if hooks.backward is None:
@@ -7537,19 +10997,43 @@ def launch(
                         max_blocks=max_blocks,
                         block_dim=block_dim,
                         adjoint=adjoint,
+                        fwd_args=fwd_args,
+                        adj_args=adj_args,
                     )
                     return launch
                 else:
-                    runtime.core.wp_cuda_launch_kernel(
+                    # Build APIC info if a CUDA APIC capture is active so the
+                    # adjoint launch is recorded into the byte stream. The CUDA
+                    # rebuild replays is_forward=0 launches with their adjoint
+                    # parameter block (record-and-execute: the live launch still
+                    # issues onto the captured stream).
+                    apic_info_ptr = None
+                    apic_capture = _get_apic_capture_for_device(device)
+                    if apic_capture is not None:
+                        apic_info = apic_capture.build_launch_info(
+                            kernel,
+                            module_exec,
+                            hooks,
+                            params,
+                            fwd_args,
+                            True,
+                            adj_args=adj_args,
+                        )
+                        apic_info_ptr = ctypes.byref(apic_info)
+                    if runtime.core.wp_cuda_launch_kernel(
                         device.context,
                         hooks.backward,
                         bounds.size,
                         max_blocks,
                         block_dim,
+                        int(kernel.grid_stride),
+                        cluster_dim,
                         hooks.backward_smem_bytes,
                         kernel_params,
                         stream.cuda_stream,
-                    )
+                        apic_info_ptr,
+                    ):
+                        _raise_cuda_launch_error(kernel, device, hooks, True)
 
             else:
                 if hooks.forward is None:
@@ -7567,26 +11051,43 @@ def launch(
                         device=device,
                         max_blocks=max_blocks,
                         block_dim=block_dim,
+                        fwd_args=fwd_args,
                     )
                     return launch
                 else:
-                    # launch
-                    runtime.core.wp_cuda_launch_kernel(
+                    # Build APIC info if CUDA APIC capture is active
+                    apic_info_ptr = None
+                    apic_capture = _get_apic_capture_for_device(device)
+                    if apic_capture is not None:
+                        apic_info = apic_capture.build_launch_info(
+                            kernel,
+                            module_exec,
+                            hooks,
+                            params,
+                            fwd_args,
+                            False,
+                        )
+                        apic_info_ptr = ctypes.byref(apic_info)
+                    if runtime.core.wp_cuda_launch_kernel(
                         device.context,
                         hooks.forward,
                         bounds.size,
                         max_blocks,
                         block_dim,
+                        int(kernel.grid_stride),
+                        cluster_dim,
                         hooks.forward_smem_bytes,
                         kernel_params,
                         stream.cuda_stream,
-                    )
+                        apic_info_ptr,
+                    ):
+                        _raise_cuda_launch_error(kernel, device, hooks, False)
 
             try:
                 runtime.verify_cuda_device(device)
             except Exception as e:
-                print(f"Error launching kernel: {kernel.key} on device {device}")
-                raise e
+                log_error(f"Error launching kernel: {kernel.key} on device {device}: {e}")
+                raise
 
     # record on tape if one is active
     if runtime.tape and record_tape:
@@ -7650,9 +11151,7 @@ def launch_tiled(*args, **kwargs):
     if device.is_cpu:
         kwargs["block_dim"] = 1
 
-    dim = kwargs["dim"]
-    if not isinstance(dim, list):
-        dim = list(dim) if isinstance(dim, tuple) else [dim]
+    dim = _canonicalize_dim(kwargs["dim"])
 
     if len(dim) > 3:
         raise RuntimeError("wp.launch_tiled() requires a grid with fewer than 4 dimensions")
@@ -7745,6 +11244,13 @@ def get_suggested_block_size(kernel, device: DeviceLike = None) -> tuple[int, in
         ctypes.byref(min_grid_size),
     )
     if not success:
+        if hooks.forward_smem_shortfall is not None:
+            raise RuntimeError(
+                f"CUDA occupancy query failed for kernel '{kernel.key}' on device '{device}': the forward "
+                f"kernel requests {hooks.forward_smem_bytes} bytes of dynamic shared memory, "
+                f"{hooks.forward_smem_shortfall}. {_SMEM_MITIGATION_MSG}"
+            )
+
         err = runtime.get_error_string()
         raise RuntimeError(f"CUDA occupancy query failed for kernel '{kernel.key}' on device '{device}': {err}")
 
@@ -7815,6 +11321,60 @@ def synchronize_stream(stream_or_device: Stream | DeviceLike | None = None):
         runtime.core.wp_cuda_stream_synchronize(stream.cuda_stream)
 
 
+def cuda_profiler_start(device: DeviceLike = None):
+    """Begin CUDA profiler data collection.
+
+    This is equivalent to the driver API ``cuProfilerStart`` and operates on the CUDA
+    context of ``device`` (the current device by default) rather than process-wide.
+    Configure Nsight Systems with ``--capture-range=cudaProfilerApi`` or Nsight
+    Compute with ``--profile-from-start off`` to restrict data collection to the
+    selected region. The attached profiler and its configuration determine which
+    activity is collected, including CUDA API calls, allocations, transfers, kernels,
+    and synchronization.
+
+    Example:
+        .. code-block:: python
+
+            wp.cuda_profiler_start()
+            run_workload()
+            wp.cuda_profiler_stop()
+
+    Has no effect on CPU-only builds or when ``device`` is not a CUDA device. Profiler
+    control is not reference-counted, so nested or overlapping start/stop calls on the
+    same context are not tracked—each call maps directly to the underlying CUDA call.
+
+    Args:
+        device: Device whose CUDA context profiling is started for.
+    """
+
+    init()
+
+    device = runtime.get_device(device)
+    if not device.is_cuda:
+        return
+    if not runtime.core.wp_cuda_profiler_start(device.context):
+        raise RuntimeError(f"cuda_profiler_start failed: {runtime.get_error_string()}")
+
+
+def cuda_profiler_stop(device: DeviceLike = None):
+    """End CUDA profiler data collection.
+
+    This is equivalent to the driver API ``cuProfilerStop`` and operates on the CUDA
+    context of ``device`` (the current device by default). See :func:`cuda_profiler_start`.
+
+    Args:
+        device: Device whose CUDA context profiling is stopped for.
+    """
+
+    init()
+
+    device = runtime.get_device(device)
+    if not device.is_cuda:
+        return
+    if not runtime.core.wp_cuda_profiler_stop(device.context):
+        raise RuntimeError(f"cuda_profiler_stop failed: {runtime.get_error_string()}")
+
+
 def synchronize_event(event: Event):
     """Synchronize the calling CPU thread with an event recorded on a CUDA stream.
 
@@ -7869,7 +11429,7 @@ def force_load(
         devices = [get_device(device)]
 
     if modules is None:
-        modules = user_modules.values()
+        modules = list(user_modules.values())
 
     if max_workers is None:
         if warp.config.load_module_max_workers is None:
@@ -7878,16 +11438,33 @@ def force_load(
         else:
             max_workers = warp.config.load_module_max_workers
 
+    # Copy each module's loaded variant keys before the loads below mutate
+    # m.execs (the parallel path writes it concurrently).
+    loaded_variants = {m: tuple(m.execs) for m in modules}
+
+    def _load_block_dims(m: Module, d: Device) -> list[int | None]:
+        # With no explicit block_dim, preload the variants already loaded on
+        # this device rather than the module-level default, so we don't
+        # compile a default-block_dim variant the caller never requested.
+        # Filtering by context keeps this device-scoped (a CPU block_dim never
+        # leaks into a CUDA preload).
+        if block_dim is not None:
+            return [block_dim]
+        loaded = [dim for (ctx, dim) in loaded_variants[m] if ctx == d.context]
+        return loaded or [None]
+
     if max_workers <= 1 or (len(devices) * len(modules)) == 1:
         # serial loading; avoid the overhead of using a thread pool
         for d in devices:
             for m in modules:
-                m.load(d, block_dim=block_dim)
+                for dim in _load_block_dims(m, d):
+                    m.load(d, block_dim=dim)
     else:
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             for d in devices:
                 for m in modules:
-                    executor.submit(m.load, d, block_dim=block_dim)
+                    for dim in _load_block_dims(m, d):
+                        executor.submit(m.load, d, block_dim=dim)
 
     if is_cuda_available():
         # restore original context to avoid side effects
@@ -7991,8 +11568,9 @@ def load_module(
             or Warp :class:`Module`. If ``None``, loads the module that called this function.
         device: The device or list of devices to load the module on. If ``None``, load on all devices.
         recursive: Whether to load submodules. For example, if the given module is
-            ``warp.render``, this will also load ``warp.render.utils`` and
-            ``warp.render.opengl``.
+            ``warp.optim``, this also loads every registered ``warp.optim.*``
+            submodule containing ``@wp.kernel``, ``@wp.func``, or ``@wp.struct``
+            definitions.
         block_dim: The number of threads per block (always 1 for ``"cpu"`` devices).
         max_workers: The maximum number of parallel threads to use for loading modules. ``0`` means serial loading.
             If ``None``, ```warp.config.load_module_max_workers`` determines the default.
@@ -8108,7 +11686,7 @@ def compile_aot_module(
     module_object = _resolve_module(module)
 
     if strip_hash is not None:
-        module_object.options["strip_hash"] = strip_hash
+        module_object._set_strip_hash(strip_hash)
 
     # Validate generic kernels for AOT compilation
     strip_hash_enabled = module_object.options.get("strip_hash", False)
@@ -8142,9 +11720,7 @@ def compile_aot_module(
 
     # Warn if there are generic kernels without overloads
     if no_overloads:
-        from warp._src.utils import warn  # noqa: PLC0415
-
-        warn(
+        log_warning(
             f"Generic kernels without overloads will be skipped during AOT compilation. "
             f"Add overloads using wp.overload() or the @wp.overload decorator to compile them. "
             f"Kernels without overloads: {', '.join(no_overloads)}",
@@ -8158,6 +11734,30 @@ def compile_aot_module(
             f"Generic kernel overloads require unique hash suffixes to avoid name collisions. "
             f"Use strip_hash=False or ensure each generic kernel has only one overload. "
             f"Kernels: {', '.join(multiple_overloads_with_strip_hash)}"
+        )
+
+    # Warn when producing non-portable CPU AOT modules
+    resolved_cpu_flags = _resolve_cpu_compiler_flags(
+        module_object.options["cpu_compiler_flags"], warp.config.cpu_compiler_flags
+    )
+    aot_targets_cpu = False
+    if device is None and not arch:
+        # Default device — check if it's CPU
+        aot_targets_cpu = get_device().is_cpu
+    elif isinstance(device, list):
+        aot_targets_cpu = any(get_device(d).is_cpu for d in device)
+    elif device is not None:
+        aot_targets_cpu = get_device(device).is_cpu
+
+    if aot_targets_cpu and _uses_march_native(resolved_cpu_flags):
+        log_warning(
+            "compile_aot_module: CPU module is being compiled with -march=native. "
+            "The result requires this CPU's instruction set extensions "
+            "and may not run on CPUs with fewer features. "
+            "Set cpu_compiler_flags='' for a portable build.",
+            category=UserWarning,
+            stacklevel=2,
+            once=True,
         )
 
     if device is None and arch:
@@ -8189,7 +11789,7 @@ def load_aot_module(
     arch: int | None = None,
     module_dir: str | os.PathLike | None = None,
     use_ptx: bool | None = None,
-    strip_hash: bool = False,
+    strip_hash: bool | None = None,
 ) -> None:
     """Load a previously compiled module (ahead of time).
 
@@ -8238,7 +11838,7 @@ def load_aot_module(
     module_object = _resolve_module(module)
 
     if strip_hash is not None:
-        module_object.options["strip_hash"] = strip_hash
+        module_object._set_strip_hash(strip_hash)
 
     if module_dir is None:
         module_dir = os.path.join(warp.config.kernel_cache_dir, module_object.get_module_identifier())
@@ -8296,6 +11896,8 @@ def set_module_options(options: dict[str, Any], module: Any = None):
     * **max_unroll**: The maximum fixed-size loop to unroll, defaults to the value of ``warp.config.max_unroll``.
     * **enable_backward**: Whether to generate the backward pass for kernels, defaults to the value of ``warp.config.enable_backward``.
     * **enable_mathdx_gemm**: Use libmathdx (cuBLASDx) for ``tile_matmul`` on GPU. If ``None`` (the default), defers to ``warp.config.enable_mathdx_gemm`` at compile time.
+    * **enable_mathdx_solver**: Use libmathdx (cuSolverDx) for ``tile_cholesky``, ``tile_cholesky_solve``, ``tile_lower_solve``, and ``tile_upper_solve`` on GPU. If ``None`` (the default), defers to ``warp.config.enable_mathdx_solver`` at compile time.
+    * **enable_mathdx_fft**: Use libmathdx (cuFFTDx) for ``tile_fft`` / ``tile_ifft`` on GPU. If ``None`` (the default), defers to ``warp.config.enable_mathdx_fft`` at compile time.
     * **fast_math**: Enable fast math for CUDA compilation, defaults to ``False``.
     * **fuse_fp**: Enable floating-point contraction (FMA fusion) during compilation, defaults to ``True``.
     * **lineinfo**: Emit line-number debug info for CUDA kernels, defaults to the value of ``warp.config.lineinfo``.
@@ -8303,9 +11905,12 @@ def set_module_options(options: dict[str, Any], module: Any = None):
     * **mode**: The compilation mode to use, can be ``"debug"`` or ``"release"``, defaults to the value of ``warp.config.mode``.
     * **optimization_level**: Compiler optimization level (0-3). When ``None``, falls back to ``warp.config.optimization_level``; if that is also ``None``, uses target-specific defaults (``-O2`` for CPU, ``-O3`` for CUDA).
     * **cpu_compiler_flags**: CPU compiler flags (see ``warp.config.cpu_compiler_flags``), defaults to the global config value when ``None``.
+    * **deterministic**: Determinism guarantee for supported atomic operations. Accepted values are ``warp.DeterministicMode.NOT_GUARANTEED``, ``warp.DeterministicMode.RUN_TO_RUN``, and ``warp.DeterministicMode.GPU_TO_GPU``. Defaults to the value of ``warp.config.deterministic`` when the module is created.
+    * **deterministic_max_records**: Per-target, per-thread upper bound for deterministic scatter records. Defaults to ``0``, which means use the code-generated lower bound only. This is useful when dynamic loops or repeated visits to the same atomic site can emit more records than static analysis can prove.
     * **block_dim**: The default number of threads to assign to each block, defaults to ``256``.
     * **compile_time_trace**: Enable compile-time tracing, defaults to the value of ``warp.config.compile_time_trace``.
     * **strip_hash**: Omit the content hash from compiled kernel file names, defaults to ``False``.
+    * **default_grid_stride**: Whether kernels in this module that do not set ``grid_stride`` explicitly compile with a grid-stride loop. When ``None`` (the default), defers to ``warp.config.default_grid_stride`` (which defaults to grid-stride); set ``False`` to opt the module's kernels into the lean launch. A per-kernel ``@wp.kernel(grid_stride=...)`` always takes precedence.
 
     Args:
 
@@ -8317,8 +11922,11 @@ def set_module_options(options: dict[str, Any], module: Any = None):
     else:
         module_name = module.__name__
 
-    get_module(module_name).options.update(options)
-    get_module(module_name).mark_modified()
+    module_object = get_module(module_name)
+    if "strip_hash" in options:
+        module_object._set_strip_hash(options["strip_hash"])
+    module_object.options.update(options)
+    module_object.mark_modified()
 
 
 def get_module_options(module: Any = None) -> dict[str, Any]:
@@ -8349,7 +11957,7 @@ def _unregister_capture(device: Device, stream: Stream, graph: Graph):
 def _register_capture(device: Device, stream: Stream, graph: Graph, capture_id: int):
     """Register a graph capture with the device and runtime.
 
-    Makes the graph discoverable through its capture_id so that retain_module_exec() can be called
+    Makes the graph discoverable through its capture_id so that _retain_module_exec() can be called
     when launching kernels during graph capture. This ensures modules are retained until graph execution completes.
 
     Args:
@@ -8365,35 +11973,98 @@ def _register_capture(device: Device, stream: Stream, graph: Graph, capture_id: 
     runtime.captures[capture_id] = graph
 
 
+def _get_apic_capture_for_device(device: Device) -> APICapture | None:
+    """Return the active APIC capture if it targets ``device``, else ``None``.
+
+    ``runtime._apic_capture`` is a global shared across CPU and CUDA captures, so
+    device-scoped call sites (launch, copy, conditionals, region tracking) must
+    confirm it targets the op's device before recording.
+    """
+    apic_capture = runtime._apic_capture if runtime is not None else None
+    if apic_capture is not None and apic_capture.device == device:
+        return apic_capture
+    return None
+
+
 def capture_begin(
     device: DeviceLike = None,
     stream: Stream | None = None,
     force_module_load: bool | None = None,
     external: bool = False,
+    apic: bool = False,
+    capture_mode: CaptureMode = CaptureMode.THREAD_LOCAL,
 ):
-    """Begin capture of a CUDA graph
+    """Begin capture of a graph.
 
-    Captures all subsequent kernel launches and memory operations on CUDA devices.
-    This can be used to record large numbers of kernels and replay them with low overhead.
+    Records supported Warp operations subsequently issued on the selected
+    device. On CUDA devices, the CUDA driver captures operations into a CUDA
+    graph. On CPU devices, operations are recorded into an API Capture (APIC)
+    operation stream, which :func:`capture_launch` replays in C++.
 
-    If `device` is specified, the capture will begin on the CUDA stream currently
-    associated with the device.  If `stream` is specified, the capture will begin
-    on the given stream.  If both are omitted, the capture will begin on the current
-    stream of the current device.
+    If ``apic=True``, APIC recording is also performed alongside CUDA graph
+    capture, and the result can be serialized to a ``.wrp`` file via
+    :func:`capture_save`. The flag has no effect on CPU (recording is always on
+    there) beyond gating whether :func:`capture_save` is allowed.
 
     Args:
-        device: The CUDA device to capture on
-        stream: The CUDA stream to capture on
+        device: The device to capture on (CUDA or CPU).
+        stream: The CUDA stream to capture on (CUDA only).
         force_module_load: Whether to force loading of all kernels before capture.
           In general it is better to use :func:`~warp.load_module()` to selectively load kernels.
           When running with CUDA drivers that support CUDA 12.3 or newer, this option is not recommended to be set to
           ``True`` because kernels can be loaded during graph capture on more recent drivers. If this argument is
           ``None``, then the behavior inherits from ``wp.config.enable_graph_capture_module_load_by_default`` if the
           driver is older than CUDA 12.3.
-        external: Whether the capture was already started externally
-
+        external: Whether the capture was already started externally (CUDA only).
+          The ``capture_mode`` argument should specify the mode that was used to
+          initiate the external capture.
+        apic: Whether to allow :func:`capture_save` on the captured graph. On
+          CUDA this also enables APIC operation-stream recording during the
+          capture; on CPU, recording happens regardless because it is the only
+          replay mechanism.
+        capture_mode: The :class:`~warp.CaptureMode` (i.e.
+          ``cudaStreamCaptureMode``) used when Warp opens the capture.
+          Defaults to :attr:`CaptureMode.THREAD_LOCAL`. Use
+          :attr:`CaptureMode.RELAXED` when composing with libraries that
+          may call capture-unsafe CUDA runtime APIs during the capture
+          (e.g. lazy context initialization). Ignored on CPU devices.
     """
+    from warp._src.apic.capture import APICapture  # noqa: PLC0415
 
+    if stream is not None:
+        device = stream.device
+    else:
+        device = runtime.get_device(device)
+
+    # Reject nested captures
+    if runtime._apic_capture is not None:
+        raise RuntimeError("Graph capture already in progress")
+
+    # ---- CPU capture path ----
+    if device.is_cpu:
+        if force_module_load:
+            force_load(device)
+
+        # CPU always records (needed for CPU graph replay)
+        apic_capture = APICapture(device, runtime, apic_savable=apic)
+        apic_capture.begin_recording()
+
+        try:
+            graph = Graph(device)
+            graph.apic = apic
+            graph.apic_state = apic_capture.apic_state
+            graph._apic_capture = apic_capture
+
+            # Store in runtime so launch() can find it
+            runtime._apic_capture = apic_capture
+            runtime._apic_graph = graph
+        except Exception:
+            apic_capture.end_recording()
+            apic_capture.destroy()
+            raise
+        return
+
+    # ---- CUDA capture path ----
     if force_module_load is None:
         if runtime.driver_version is not None and runtime.driver_version >= (12, 3):
             # Driver versions 12.3 and can compile modules during graph capture
@@ -8404,45 +12075,73 @@ def capture_begin(
     if warp.config.verify_cuda:
         raise RuntimeError("Cannot use CUDA error verification during graph capture")
 
-    if stream is not None:
-        device = stream.device
-    else:
-        device = runtime.get_device(device)
-        if not device.is_cuda:
-            raise RuntimeError("Must be a CUDA device")
+    if stream is None:
         stream = device.stream
 
-    if external:
-        # make sure the stream is already capturing
-        if not stream.is_capturing:
-            raise RuntimeError("External capture reported, but the stream is not capturing")
-    else:
-        # make sure the stream is not capturing yet
-        if stream.is_capturing:
-            raise RuntimeError("Graph capture already in progress on this stream")
+    # Create APIC recording state if requested
+    apic_capture = None
+    if apic:
+        apic_capture = APICapture(device, runtime, apic_savable=True)
+        apic_capture.begin_recording()
 
-        if force_module_load:
-            force_load(device)
+    try:
+        if external:
+            # make sure the stream is already capturing
+            if not stream.is_capturing:
+                raise RuntimeError("External capture reported, but the stream is not capturing")
+        else:
+            # make sure the stream is not capturing yet
+            if stream.is_capturing:
+                raise RuntimeError("Graph capture already in progress on this stream")
 
-    if not runtime.core.wp_cuda_graph_begin_capture(device.context, stream.cuda_stream, int(external)):
-        raise RuntimeError(runtime.get_error_string())
+            if force_module_load:
+                force_load(device)
+
+        if not runtime.core.wp_cuda_graph_begin_capture(
+            device.context, stream.cuda_stream, int(external), int(CaptureMode(capture_mode))
+        ):
+            raise RuntimeError(runtime.get_error_string())
+    except Exception:
+        if apic_capture is not None:
+            apic_capture.end_recording()
+            apic_capture.destroy()
+        raise
 
     capture_id = runtime.core.wp_cuda_stream_get_capture_id(stream.cuda_stream)
     graph = Graph(device, capture_id)
+
+    # Attach APIC capture state if recording
+    if apic_capture is not None:
+        graph.apic = True
+        graph.apic_state = apic_capture.apic_state
+        graph._apic_capture = apic_capture
+        runtime._apic_capture = apic_capture
+        runtime._apic_graph = graph
 
     _register_capture(device, stream, graph, capture_id)
 
 
 def capture_end(device: DeviceLike = None, stream: Stream | None = None) -> Graph:
-    """End the capture of a CUDA graph.
+    """End the capture of a graph.
 
     Args:
-        device: The CUDA device where capture began
-        stream: The CUDA stream where capture began
+        device: The device where capture began
+        stream: The CUDA stream where capture began (CUDA only)
 
     Returns:
         A :class:`Graph` object that can be launched with :func:`~warp.capture_launch()`
     """
+
+    # ---- CPU capture path ----
+    if runtime._apic_graph is not None and runtime._apic_graph.device.is_cpu:
+        graph = runtime._apic_graph
+        apic_capture = graph._apic_capture
+        if apic_capture is not None:
+            apic_capture.end_recording()
+        graph._apic_recording_suspended = False  # an ended graph is not resumable
+        runtime._apic_capture = None
+        runtime._apic_graph = None
+        return graph
 
     if stream is not None:
         device = stream.device
@@ -8463,6 +12162,12 @@ def capture_end(device: DeviceLike = None, stream: Stream | None = None) -> Grap
     # get the graph executable
     g = ctypes.c_void_p()
     result = runtime.core.wp_cuda_graph_end_capture(device.context, stream.cuda_stream, ctypes.byref(g))
+
+    # End APIC recording regardless of capture success
+    if graph._apic_capture is not None:
+        graph._apic_capture.end_recording()
+        runtime._apic_capture = None
+        runtime._apic_graph = None
 
     if not result:
         # A concrete error should've already been reported, so we don't need to go into details here
@@ -8520,7 +12225,27 @@ def is_conditional_graph_supported() -> bool:
     )
 
 
-def capture_pause(device: DeviceLike = None, stream: Stream | None = None) -> Graph:
+def capture_pause(
+    device: DeviceLike = None,
+    stream: Stream | None = None,
+    *,
+    _suspend_apic_recording: bool = True,
+) -> Graph:
+    # ---- CPU APIC capture path ----
+    # A CPU APIC capture has no CUDA stream to pause; suspend byte-stream
+    # recording instead so host operations performed while paused (e.g. creating
+    # cached FEM quadrature arrays) are not recorded into the graph. Resume
+    # continues appending to the same stream.
+    if runtime._apic_graph is not None and runtime._apic_graph.device.is_cpu:
+        graph = runtime._apic_graph
+        apic_capture = graph._apic_capture
+        if apic_capture is not None:
+            apic_capture.end_recording()
+        graph._apic_recording_suspended = True
+        runtime._apic_capture = None
+        runtime._apic_graph = None
+        return graph
+
     if stream is not None:
         device = stream.device
     else:
@@ -8543,10 +12268,37 @@ def capture_pause(device: DeviceLike = None, stream: Stream | None = None) -> Gr
 
     graph.graph = g
 
+    if _suspend_apic_recording and graph._apic_capture is not None:
+        graph._apic_capture.end_recording()
+        graph._apic_recording_suspended = True
+        runtime._apic_capture = None
+        runtime._apic_graph = None
+    else:
+        graph._apic_recording_suspended = False
+
     return graph
 
 
-def capture_resume(graph: Graph, device: DeviceLike = None, stream: Stream | None = None):
+def capture_resume(
+    graph: Graph,
+    device: DeviceLike = None,
+    stream: Stream | None = None,
+    *,
+    _resume_apic_recording: bool = True,
+):
+    # ---- CPU APIC capture path ---- (mirror of capture_pause)
+    if graph is not None and graph.device.is_cpu and graph._apic_capture is not None:
+        # After capture_end() the graph keeps _apic_capture for replay, so guard
+        # against resuming a finished (never-paused) graph and restarting
+        # recording on it.
+        if not getattr(graph, "_apic_recording_suspended", False):
+            raise RuntimeError("CPU graph capture is not paused")
+        runtime._apic_capture = graph._apic_capture
+        runtime._apic_graph = graph
+        graph._apic_capture.begin_recording()
+        graph._apic_recording_suspended = False
+        return
+
     if stream is not None:
         device = stream.device
     else:
@@ -8563,9 +12315,88 @@ def capture_resume(graph: Graph, device: DeviceLike = None, stream: Stream | Non
 
     _register_capture(device, stream, graph, capture_id)
 
+    if _resume_apic_recording and graph._apic_recording_suspended and graph._apic_capture is not None:
+        runtime._apic_capture = graph._apic_capture
+        runtime._apic_graph = graph
+        graph._apic_capture.begin_recording()
+        graph._apic_recording_suspended = False
+
 
 # reusable pinned readback buffer for conditions
 condition_host = None
+
+
+def _apic_capture_branch(callback, **kwargs):
+    """Run ``callback`` with the APIC byte stream redirected into a fresh
+    sub-stream. Returns the branch body (an opaque void* owned by C++,
+    consumed by ``wp_apic_record_conditional``).
+
+    Kernel launches, memcpy, and memset are recorded but not executed under
+    an active APIC capture (wp_cpu_launch_kernel / wp_memcpy_* skip the
+    execute path when ``g_apic_state`` is set), so the branch body's
+    side-effects on tracked arrays only land at replay time. This matches
+    CUDA graph capture semantics.
+    """
+    apic_capture = runtime._apic_capture
+    start = runtime.core.wp_apic_begin_branch(apic_capture.apic_state)
+    try:
+        if isinstance(callback, Graph):
+            raise NotImplementedError(
+                "APIC capture_if/capture_while with Graph branches is not yet implemented; pass a Callable instead"
+            )
+        if not isinstance(callback, Callable):
+            raise TypeError("branch must be a Callable")
+        callback(**kwargs)
+    except Exception:
+        # Free the body we'd otherwise leak.
+        body = runtime.core.wp_apic_end_branch(apic_capture.apic_state, start)
+        runtime.core.wp_apic_free_branch_body(body)
+        raise
+    return runtime.core.wp_apic_end_branch(apic_capture.apic_state, start)
+
+
+def _apic_record_capture_if(condition, on_true, on_false, **kwargs):
+    from warp._src.apic.types import APIC_OP_IF  # noqa: PLC0415
+
+    apic_capture = runtime._apic_capture
+    cond_region_id, cond_offset = apic_capture.track_array(condition)
+    if cond_region_id < 0:
+        raise RuntimeError("capture_if(): condition array could not be tracked for APIC capture (null pointer?)")
+    branch_a = ctypes.c_void_p()
+    branch_b = ctypes.c_void_p()
+    try:
+        if on_true is not None:
+            branch_a.value = _apic_capture_branch(on_true, **kwargs)
+        if on_false is not None:
+            branch_b.value = _apic_capture_branch(on_false, **kwargs)
+    except Exception:
+        if branch_a.value:
+            runtime.core.wp_apic_free_branch_body(branch_a)
+        if branch_b.value:
+            runtime.core.wp_apic_free_branch_body(branch_b)
+        raise
+    runtime.core.wp_apic_record_conditional(
+        apic_capture.apic_state, APIC_OP_IF, cond_region_id, cond_offset, branch_a, branch_b
+    )
+
+
+def _apic_record_capture_while(condition, while_body, **kwargs):
+    from warp._src.apic.types import APIC_OP_WHILE  # noqa: PLC0415
+
+    apic_capture = runtime._apic_capture
+    cond_region_id, cond_offset = apic_capture.track_array(condition)
+    if cond_region_id < 0:
+        raise RuntimeError("capture_while(): condition array could not be tracked for APIC capture (null pointer?)")
+    body = ctypes.c_void_p()
+    try:
+        body.value = _apic_capture_branch(while_body, **kwargs)
+    except Exception:
+        if body.value:
+            runtime.core.wp_apic_free_branch_body(body)
+        raise
+    runtime.core.wp_apic_record_conditional(
+        apic_capture.apic_state, APIC_OP_WHILE, cond_region_id, cond_offset, body, None
+    )
 
 
 def capture_if(
@@ -8580,7 +12411,9 @@ def capture_if(
     The condition value is retrieved from the first element of the ``condition`` array.
 
     This function is particularly useful with CUDA graphs, but can be used without graph capture as well.
-    CUDA 12.4+ is required to take advantage of conditional graph nodes for dynamic control flow.
+    CUDA 12.4+ is required for CUDA graph conditional nodes. During APIC recording (all CPU captures and CUDA
+    captures with ``apic=True``), branch bodies must be callbacks; passing :class:`Graph` objects is not yet
+    supported. CUDA capture with ``apic=False`` supports either form.
 
     Args:
         condition: Warp array holding the condition value.
@@ -8608,6 +12441,16 @@ def capture_if(
         graph = device.captures.get(stream)
     else:
         graph = None
+
+    # Under CPU APIC capture, record an APIC_OP_IF op with the two branches
+    # captured as nested sub-streams. wp_cpu_launch_kernel / wp_memcpy_*
+    # skip execution while recording is live, so the callback's side
+    # effects on tracked arrays only land at replay time (matches CUDA
+    # graph capture semantics).
+    apic_capture = _get_apic_capture_for_device(device)
+    if device.is_cpu and apic_capture is not None:
+        _apic_record_capture_if(condition, on_true, on_false, **kwargs)
+        return
 
     if graph is None:
         # if no graph is active, just execute the correct branch directly
@@ -8644,6 +12487,27 @@ def capture_if(
     # ensure conditional graph nodes are supported
     assert_conditional_graph_support()
 
+    # Under a CUDA APIC capture, record an APIC_OP_IF op alongside building the
+    # live conditional nodes (record-and-execute). Each branch callback runs
+    # exactly once: its kernel launches are captured into the native body graph
+    # AND recorded into an APIC branch sub-stream (the launch hook records while a
+    # CUDA APIC capture is active), so a saved .wrp can rebuild the conditional.
+    # Graph branches are not yet supported under APIC capture.
+    apic_capture = _get_apic_capture_for_device(device)
+    apic_recording = apic_capture is not None
+    cond_region_id = -1
+    cond_offset = 0
+    if apic_recording:
+        if (on_true is not None and not isinstance(on_true, Callable)) or (
+            on_false is not None and not isinstance(on_false, Callable)
+        ):
+            raise NotImplementedError(
+                "APIC capture_if with Graph branches is not yet implemented; pass a Callable instead"
+            )
+        cond_region_id, cond_offset = apic_capture.track_array(condition)
+        if cond_region_id < 0:
+            raise RuntimeError("capture_if(): condition array could not be tracked for APIC capture (null pointer?)")
+
     # insert conditional node
     graph_on_true = ctypes.c_void_p()
     graph_on_false = ctypes.c_void_p()
@@ -8659,61 +12523,116 @@ def capture_if(
         raise RuntimeError(runtime.get_error_string())
 
     # pause capturing parent graph
-    main_graph = capture_pause(stream=stream)
+    main_graph = capture_pause(stream=stream, _suspend_apic_recording=False)
     # store the pointer to the cuda graph to restore it later
     main_graph_ptr = main_graph.graph
 
-    # capture if-graph
-    if on_true is not None:
-        # temporarily repurpose the main_graph python object such that all dependencies
-        # added through retain_module_exec() end up in the correct python graph object
-        main_graph.graph = graph_on_true
-        capture_resume(main_graph, stream=stream)
-        if isinstance(on_true, Callable):
-            on_true(**kwargs)
-        elif isinstance(on_true, Graph):
-            if not runtime.core.wp_cuda_graph_insert_child_graph(
-                device.context,
-                stream.cuda_stream,
-                on_true.graph,
-            ):
+    branch_a = ctypes.c_void_p()
+    branch_b = ctypes.c_void_p()
+    # Begin handles are hoisted so the except can roll back a branch begun but not yet
+    # ended (body raised before wp_apic_end_branch). branch_capture_active tracks whether
+    # a branch sub-capture is currently live, so cleanup knows whether it must
+    # capture_pause(stream) before restoring the parent graph and resuming its capture.
+    branch_a_start = None
+    branch_b_start = None
+    branch_capture_active = False
+    try:
+        # capture if-graph
+        if on_true is not None:
+            # temporarily repurpose the main_graph python object such that all dependencies
+            # added through _retain_module_exec() end up in the correct python graph object
+            main_graph.graph = graph_on_true
+            branch_a_start = runtime.core.wp_apic_begin_branch(apic_capture.apic_state) if apic_recording else None
+            capture_resume(main_graph, stream=stream, _resume_apic_recording=False)
+            branch_capture_active = True
+            if isinstance(on_true, Callable):
+                on_true(**kwargs)
+            elif isinstance(on_true, Graph):
+                if not runtime.core.wp_cuda_graph_insert_child_graph(
+                    device.context,
+                    stream.cuda_stream,
+                    on_true.graph,
+                ):
+                    raise RuntimeError(runtime.get_error_string())
+            else:
+                raise TypeError("on_true must be a Callable or a Graph")
+            capture_pause(stream=stream, _suspend_apic_recording=False)
+            branch_capture_active = False
+            if apic_recording:
+                branch_a.value = runtime.core.wp_apic_end_branch(apic_capture.apic_state, branch_a_start)
+
+            # check the if-body graph
+            if not runtime.core.wp_cuda_graph_check_conditional_body(graph_on_true):
                 raise RuntimeError(runtime.get_error_string())
-        else:
-            raise TypeError("on_true must be a Callable or a Graph")
-        capture_pause(stream=stream)
 
-        # check the if-body graph
-        if not runtime.core.wp_cuda_graph_check_conditional_body(graph_on_true):
-            raise RuntimeError(runtime.get_error_string())
+        # capture else-graph
+        if on_false is not None:
+            # temporarily repurpose the main_graph python object such that all dependencies
+            # added through _retain_module_exec() end up in the correct python graph object
+            main_graph.graph = graph_on_false
+            branch_b_start = runtime.core.wp_apic_begin_branch(apic_capture.apic_state) if apic_recording else None
+            capture_resume(main_graph, stream=stream, _resume_apic_recording=False)
+            branch_capture_active = True
+            if isinstance(on_false, Callable):
+                on_false(**kwargs)
+            elif isinstance(on_false, Graph):
+                if not runtime.core.wp_cuda_graph_insert_child_graph(
+                    device.context,
+                    stream.cuda_stream,
+                    on_false.graph,
+                ):
+                    raise RuntimeError(runtime.get_error_string())
+            else:
+                raise TypeError("on_false must be a Callable or a Graph")
+            capture_pause(stream=stream, _suspend_apic_recording=False)
+            branch_capture_active = False
+            if apic_recording:
+                branch_b.value = runtime.core.wp_apic_end_branch(apic_capture.apic_state, branch_b_start)
 
-    # capture else-graph
-    if on_false is not None:
-        # temporarily repurpose the main_graph python object such that all dependencies
-        # added through retain_module_exec() end up in the correct python graph object
-        main_graph.graph = graph_on_false
-        capture_resume(main_graph, stream=stream)
-        if isinstance(on_false, Callable):
-            on_false(**kwargs)
-        elif isinstance(on_false, Graph):
-            if not runtime.core.wp_cuda_graph_insert_child_graph(
-                device.context,
-                stream.cuda_stream,
-                on_false.graph,
-            ):
+            # check the else-body graph
+            if not runtime.core.wp_cuda_graph_check_conditional_body(graph_on_false):
                 raise RuntimeError(runtime.get_error_string())
-        else:
-            raise TypeError("on_false must be a Callable or a Graph")
-        capture_pause(stream=stream)
-
-        # check the else-body graph
-        if not runtime.core.wp_cuda_graph_check_conditional_body(graph_on_false):
-            raise RuntimeError(runtime.get_error_string())
+    except Exception:
+        # Roll back any branch begun-but-not-ended (so its partial ops leave the main
+        # stream) and free the extracted bodies, so APIC branch state does not leak.
+        if apic_recording:
+            if not branch_a.value and branch_a_start is not None:
+                branch_a.value = runtime.core.wp_apic_end_branch(apic_capture.apic_state, branch_a_start)
+            if branch_a.value:
+                runtime.core.wp_apic_free_branch_body(branch_a)
+            if not branch_b.value and branch_b_start is not None:
+                branch_b.value = runtime.core.wp_apic_end_branch(apic_capture.apic_state, branch_b_start)
+            if branch_b.value:
+                runtime.core.wp_apic_free_branch_body(branch_b)
+        # Leave the stream/graph consistent so the outer capture tears down cleanly: if a
+        # branch sub-capture was still live, stop it; restore the python graph object;
+        # resume the parent capture. Full recovery is impossible (the parent already holds
+        # the conditional node), so this is best-effort -- guard each step so a secondary
+        # failure cannot mask the original exception.
+        if branch_capture_active:
+            try:
+                capture_pause(stream=stream, _suspend_apic_recording=False)
+            except Exception:
+                pass
+        main_graph.graph = main_graph_ptr
+        try:
+            capture_resume(main_graph, stream=stream, _resume_apic_recording=False)
+        except Exception:
+            pass
+        raise
 
     # restore the main graph to its original state
     main_graph.graph = main_graph_ptr
 
     # resume capturing parent graph
-    capture_resume(main_graph, stream=stream)
+    capture_resume(main_graph, stream=stream, _resume_apic_recording=False)
+
+    if apic_recording:
+        from warp._src.apic.types import APIC_OP_IF  # noqa: PLC0415
+
+        runtime.core.wp_apic_record_conditional(
+            apic_capture.apic_state, APIC_OP_IF, cond_region_id, cond_offset, branch_a, branch_b
+        )
 
 
 def capture_while(condition: warp.array[int], while_body: Callable | Graph, stream: Stream | None = None, **kwargs):
@@ -8724,7 +12643,9 @@ def capture_while(condition: warp.array[int], while_body: Callable | Graph, stre
     The ``while_body`` callback is responsible for updating the condition value so the loop can terminate.
 
     This function is particularly useful with CUDA graphs, but can be used without graph capture as well.
-    CUDA 12.4+ is required to take advantage of conditional graph nodes for dynamic control flow.
+    CUDA 12.4+ is required for CUDA graph conditional nodes. During APIC recording (all CPU captures and CUDA
+    captures with ``apic=True``), the loop body must be a callback; passing a :class:`Graph` object is not yet
+    supported. CUDA capture with ``apic=False`` supports either form.
 
     Args:
         condition: Warp array holding the condition value.
@@ -8747,6 +12668,14 @@ def capture_while(condition: warp.array[int], while_body: Callable | Graph, stre
         graph = device.captures.get(stream)
     else:
         graph = None
+
+    # Under CPU APIC capture, record an APIC_OP_WHILE op with the body
+    # captured as a nested sub-stream. See capture_if() above for why the
+    # callback's side effects only land at replay time.
+    apic_capture = _get_apic_capture_for_device(device)
+    if device.is_cpu and apic_capture is not None:
+        _apic_record_capture_while(condition, while_body, **kwargs)
+        return
 
     if graph is None:
         # since no graph is active, just execute the kernels directly
@@ -8778,6 +12707,25 @@ def capture_while(condition: warp.array[int], while_body: Callable | Graph, stre
     # ensure conditional graph nodes are supported
     assert_conditional_graph_support()
 
+    # Under a CUDA APIC capture, record an APIC_OP_WHILE op alongside building the
+    # live while-node (record-and-execute). The body callback runs exactly once:
+    # its kernel launches are captured into the native body graph AND recorded
+    # into an APIC branch sub-stream (the set_condition kernel is launched
+    # internally and is not APIC-recorded -- the rebuild re-issues it after the
+    # body). Graph bodies are not yet supported under APIC capture.
+    apic_capture = _get_apic_capture_for_device(device)
+    apic_recording = apic_capture is not None
+    cond_region_id = -1
+    cond_offset = 0
+    if apic_recording:
+        if not isinstance(while_body, Callable):
+            raise NotImplementedError(
+                "APIC capture_while with a Graph body is not yet implemented; pass a Callable instead"
+            )
+        cond_region_id, cond_offset = apic_capture.track_array(condition)
+        if cond_region_id < 0:
+            raise RuntimeError("capture_while(): condition array could not be tracked for APIC capture (null pointer?)")
+
     # insert conditional while-node
     body_graph = ctypes.c_void_p()
     cond_handle = ctypes.c_uint64()
@@ -8793,59 +12741,139 @@ def capture_while(condition: warp.array[int], while_body: Callable | Graph, stre
         raise RuntimeError(runtime.get_error_string())
 
     # pause capturing parent graph and start capturing child graph
-    main_graph = capture_pause(stream=stream)
+    main_graph = capture_pause(stream=stream, _suspend_apic_recording=False)
     # store the pointer to the cuda graph to restore it later
     main_graph_ptr = main_graph.graph
 
     # temporarily repurpose the main_graph python object such that all dependencies
-    # added through retain_module_exec() end up in the correct python graph object
+    # added through _retain_module_exec() end up in the correct python graph object
     main_graph.graph = body_graph
-    capture_resume(main_graph, stream=stream)
+    body = ctypes.c_void_p()
+    branch_start = runtime.core.wp_apic_begin_branch(apic_capture.apic_state) if apic_recording else None
+    # Track whether the body sub-capture is currently live, so the except knows whether
+    # it must capture_pause(stream) before restoring the parent graph and resuming it.
+    body_capture_active = False
+    try:
+        capture_resume(main_graph, stream=stream, _resume_apic_recording=False)
+        body_capture_active = True
 
-    # capture while-body
-    if isinstance(while_body, Callable):
-        while_body(**kwargs)
-    elif isinstance(while_body, Graph):
-        if not runtime.core.wp_cuda_graph_insert_child_graph(
+        # capture while-body
+        if isinstance(while_body, Callable):
+            while_body(**kwargs)
+        elif isinstance(while_body, Graph):
+            if not runtime.core.wp_cuda_graph_insert_child_graph(
+                device.context,
+                stream.cuda_stream,
+                while_body.graph,
+            ):
+                raise RuntimeError(runtime.get_error_string())
+        else:
+            raise TypeError("while_body must be a callable or a graph")
+
+        # update condition
+        if not runtime.core.wp_cuda_graph_set_condition(
             device.context,
             stream.cuda_stream,
-            while_body.graph,
+            device.get_cuda_compile_arch(),
+            device.get_cuda_output_format() == "ptx",
+            ctypes.cast(condition.ptr, ctypes.POINTER(ctypes.c_int32)),
+            cond_handle,
         ):
             raise RuntimeError(runtime.get_error_string())
-    else:
-        raise TypeError("while_body must be a callable or a graph")
 
-    # update condition
-    if not runtime.core.wp_cuda_graph_set_condition(
-        device.context,
-        stream.cuda_stream,
-        device.get_cuda_compile_arch(),
-        device.get_cuda_output_format() == "ptx",
-        ctypes.cast(condition.ptr, ctypes.POINTER(ctypes.c_int32)),
-        cond_handle,
-    ):
-        raise RuntimeError(runtime.get_error_string())
+        # stop capturing while-body
+        capture_pause(stream=stream, _suspend_apic_recording=False)
+        body_capture_active = False
 
-    # stop capturing while-body
-    capture_pause(stream=stream)
+        if apic_recording:
+            body.value = runtime.core.wp_apic_end_branch(apic_capture.apic_state, branch_start)
 
-    # check the while-body graph
-    if not runtime.core.wp_cuda_graph_check_conditional_body(body_graph):
-        raise RuntimeError(runtime.get_error_string())
+        # check the while-body graph
+        if not runtime.core.wp_cuda_graph_check_conditional_body(body_graph):
+            raise RuntimeError(runtime.get_error_string())
+    except Exception:
+        # Mirror capture_if: don't leak the recorded branch body on failure. If
+        # the body was begun but not ended (e.g. while_body raised), end it now
+        # so the partial branch ops are rolled back out of the main stream, then
+        # free the extracted body.
+        if apic_recording:
+            if not body.value and branch_start is not None:
+                body.value = runtime.core.wp_apic_end_branch(apic_capture.apic_state, branch_start)
+            if body.value:
+                runtime.core.wp_apic_free_branch_body(body)
+        # Leave the stream/graph consistent so the outer capture tears down cleanly: if the
+        # body sub-capture was still live, stop it; restore the python graph object; resume
+        # the parent capture. Full recovery is impossible (the parent already holds the
+        # while node), so this is best-effort -- guard each step so a secondary failure
+        # cannot mask the original exception.
+        if body_capture_active:
+            try:
+                capture_pause(stream=stream, _suspend_apic_recording=False)
+            except Exception:
+                pass
+        main_graph.graph = main_graph_ptr
+        try:
+            capture_resume(main_graph, stream=stream, _resume_apic_recording=False)
+        except Exception:
+            pass
+        raise
 
     # restore the main graph to its original state
     main_graph.graph = main_graph_ptr
-    capture_resume(main_graph, stream=stream)
+    capture_resume(main_graph, stream=stream, _resume_apic_recording=False)
+
+    if apic_recording:
+        from warp._src.apic.types import APIC_OP_WHILE  # noqa: PLC0415
+
+        runtime.core.wp_apic_record_conditional(
+            apic_capture.apic_state, APIC_OP_WHILE, cond_region_id, cond_offset, body, None
+        )
 
 
 def capture_launch(graph: Graph, stream: Stream | None = None):
-    """Launch a previously captured CUDA graph
+    """Launch a previously captured graph.
+
+    For CUDA graphs, this launches via ``cudaGraphLaunch()``.
+    For CPU graphs, this replays recorded operations in a C++ loop inside Warp.
 
     Args:
-        graph: A :class:`Graph` as returned by :func:`~warp.capture_end()`
-        stream: A :class:`Stream` to launch the graph on
+        graph: A :class:`Graph` returned by :func:`~warp.capture_end()` or
+          :func:`~warp.capture_load()`.
+        stream: A :class:`Stream` to launch the graph on (CUDA only)
     """
 
+    # ---- APIC loaded graph path ----
+    if graph._native_graph is not None:
+        # CPU loaded graph: replay directly from byte stream
+        if graph.device.is_cpu:
+            if not runtime.core.wp_apic_cpu_replay_graph(graph._native_graph):
+                raise RuntimeError(f"CPU graph replay failed: {runtime.get_error_string()}")
+            return
+
+        # CUDA loaded graph: use cudaGraphLaunch
+        if stream is not None:
+            device = stream.device
+        else:
+            device = graph.device
+            stream = device.stream
+
+        if graph.graph_exec is None:
+            graph.graph = ctypes.c_void_p(runtime.core.wp_apic_get_cuda_graph(graph._native_graph))
+            graph.graph_exec = ctypes.c_void_p(runtime.core.wp_apic_get_cuda_graph_exec(graph._native_graph))
+            if not graph.graph_exec:
+                raise RuntimeError(f"Failed to build CUDA graph from APIC: {runtime.get_error_string()}")
+
+        if not runtime.core.wp_cuda_graph_launch(graph.graph_exec, stream.cuda_stream):
+            raise RuntimeError(f"Graph launch error: {runtime.get_error_string()}")
+        return
+
+    # ---- CPU graph path (live capture) ----
+    if graph.device.is_cpu and graph.apic_state is not None:
+        if not runtime.core.wp_apic_cpu_replay_state(graph.apic_state):
+            raise RuntimeError(f"CPU graph replay failed: {runtime.get_error_string() or 'no operations recorded'}")
+        return
+
+    # ---- CUDA graph path ----
     if stream is not None:
         if stream.device != graph.device:
             raise RuntimeError(f"Cannot launch graph from device {graph.device} on stream from device {stream.device}")
@@ -8867,6 +12895,313 @@ def capture_launch(graph: Graph, stream: Stream | None = None):
         raise RuntimeError(f"Graph launch error: {runtime.get_error_string()}")
 
 
+def capture_save(graph: Graph, path: str, inputs: dict | None = None, outputs: dict | None = None):
+    """Serialize a captured graph to a ``.wrp`` file for later replay.
+
+    The graph must have been captured with ``apic=True``. For graphs containing
+    recorded kernels, the ``.wrp`` file and its companion ``_modules`` directory
+    must be kept together.
+
+    Args:
+        graph: A :class:`Graph` captured with ``apic=True``.
+        path: Output path. The ``.wrp`` extension is added if missing. Creates
+          ``<stem>.wrp`` and ``<stem>_modules/``.
+        inputs: Named input arrays (e.g., ``{"positions": pos_array}``).
+        outputs: Named output arrays (e.g., ``{"results": result_array}``).
+
+    If the same array appears in both ``inputs`` and ``outputs`` (e.g., for
+    in-place operations), both names will refer to the same memory region.
+    Updating either via ``set_param`` on the loaded graph affects the same data.
+    Each name binds the array's entire base allocation rather than a view
+    offset. Arrays passed to ``set_param`` and ``get_param`` must have the same
+    byte capacity as that serialized region.
+    """
+    import os  # noqa: PLC0415
+    import shutil  # noqa: PLC0415
+
+    if not graph.apic:
+        raise RuntimeError(
+            "Graph was not captured with apic=True. Pass apic=True to capture_begin() or ScopedCapture()."
+        )
+
+    apic_capture = graph._apic_capture
+    if apic_capture is None or graph.apic_state is None:
+        raise RuntimeError("Graph has no APIC recording state.")
+
+    state = graph.apic_state
+
+    def _enc(s):
+        """Encode a string for C API calls."""
+        if isinstance(s, bytes):
+            return s
+        return s.encode("utf-8")
+
+    # Register module metadata with C++
+    for module_hash, info in apic_capture.collected_modules.items():
+        module_name = info["module_name"]
+        binary_filename = info["binary_filename"]
+
+        runtime.core.wp_apic_register_module(
+            state,
+            _enc(module_hash),
+            _enc(module_name),
+            _enc(binary_filename),
+            graph.device.get_cuda_compile_arch() if graph.device.is_cuda else 0,
+        )
+
+    # Register kernel metadata
+    for info in apic_capture.collected_kernels.values():
+        runtime.core.wp_apic_register_kernel(
+            state,
+            _enc(info["kernel_key"]),
+            _enc(info["module_hash"]),
+            _enc(info["forward_name"]),
+            _enc(info["backward_name"]),
+            info["forward_smem_bytes"],
+            info["backward_smem_bytes"],
+            info["block_dim"],
+        )
+
+    # Register named bindings
+    if inputs:
+        for name, arr in inputs.items():
+            region_id = apic_capture.get_region_id(arr)
+            runtime.core.wp_apic_register_binding(state, name.encode("utf-8"), region_id)
+    if outputs:
+        for name, arr in outputs.items():
+            region_id = apic_capture.get_region_id(arr)
+            runtime.core.wp_apic_register_binding(state, name.encode("utf-8"), region_id)
+
+    # Snapshot memory: copy device data to host and register with C++
+    for _base_id, (region_id, base_ptr, capacity, _base) in apic_capture._regions.items():
+        if graph.device.is_cuda:
+            if region_id in apic_capture._transient_regions:
+                # Allocated during capture (graph-scoped): its backing is gone now
+                # and its content is regenerated on replay. Serialize the size only
+                # and skip the device-to-host copy (which would fail and poison the
+                # CUDA context for the rebuild).
+                runtime.core.wp_apic_register_memory_region(state, region_id, capacity, 1, ctypes.c_void_p(0))
+                continue
+            # D2H copy for device memory
+            host_buf = (ctypes.c_uint8 * capacity)()
+            ok = runtime.core.wp_memcpy_d2h(
+                graph.device.context,
+                ctypes.addressof(host_buf),
+                ctypes.c_void_p(base_ptr),
+                capacity,
+                graph.device.stream.cuda_stream,
+            )
+            warp.synchronize_device(graph.device)
+            if not ok:
+                # Graph-scoped (capture-time) allocations are handled above via the
+                # transient-region branch (size-only, regenerated on replay). Any
+                # non-transient region whose memory is not host-readable here is
+                # unexpected: saving it size-only would silently drop its initial data
+                # and corrupt the replay, so fail loudly instead.
+                raise RuntimeError(
+                    f"APIC: region {region_id} could not be snapshotted for capture_save "
+                    f"(device-to-host copy failed for a non-transient region); the saved "
+                    f"graph would be missing this region's initial data."
+                )
+            runtime.core.wp_apic_register_memory_region(
+                state,
+                region_id,
+                capacity,
+                1,
+                ctypes.addressof(host_buf),
+            )
+        else:
+            # CPU memory: pass pointer directly
+            runtime.core.wp_apic_register_memory_region(
+                state,
+                region_id,
+                capacity,
+                1,
+                ctypes.c_void_p(base_ptr),
+            )
+
+    # Export CUBIN files to {path}_modules/
+    wrp_path = path if path.endswith(".wrp") else path + ".wrp"
+    base_name = wrp_path[:-4]
+    modules_dir = base_name + "_modules"
+    os.makedirs(modules_dir, exist_ok=True)
+
+    for info in apic_capture.collected_modules.values():
+        binary_path = info.get("binary_path")
+        binary_filename = info["binary_filename"]
+
+        if binary_path and os.path.exists(binary_path):
+            shutil.copy2(binary_path, os.path.join(modules_dir, binary_filename))
+            # Also copy the .meta file. CUDA modules require .meta at load time
+            # to resolve kernel shared-memory metadata. For CPU (APIC) modules,
+            # _apic_load_cpu_modules resolves kernel names directly from the
+            # C++ graph via wp_apic_get_kernel_forward_name / _backward_name,
+            # so copying .meta for CPU is harmless but unnecessary.
+            meta_filename = os.path.splitext(binary_filename)[0] + ".meta"
+            meta_path = os.path.join(os.path.dirname(binary_path), meta_filename)
+            if os.path.exists(meta_path):
+                shutil.copy2(meta_path, os.path.join(modules_dir, meta_filename))
+        else:
+            raise RuntimeError(
+                f"APIC: Could not find compiled binary for module {info['module_name']} "
+                f"at {binary_path}. Ensure modules are compiled before calling capture_save()."
+            )
+
+    # Register meshes used during capture
+    for mesh_id in apic_capture.collected_mesh_ids:
+        if not runtime.core.wp_apic_register_mesh(state, ctypes.c_uint64(mesh_id)):
+            raise RuntimeError(f"APIC: failed to register mesh for capture_save. {runtime.get_error_string()}")
+
+    # Write .wrp file
+    target_arch = graph.device.get_cuda_compile_arch() if graph.device.is_cuda else 0
+    context = graph.device.context if graph.device.is_cuda else None
+    result = runtime.core.wp_apic_state_save(state, wrp_path.encode("utf-8"), target_arch, context)
+    if not result:
+        raise RuntimeError(f"Failed to save APIC graph to {wrp_path}. {runtime.get_error_string()}")
+
+
+def capture_load(path: str, device: DeviceLike = None) -> Graph:
+    """Load a serialized graph from a ``.wrp`` file.
+
+    For graphs containing recorded kernels, the companion
+    ``<stem>_modules/`` directory created by :func:`capture_save` must remain
+    next to the file. ``device`` must have the same device family (CPU or CUDA)
+    as the saved graph.
+
+    Args:
+        path: Path to the ``.wrp`` file (extension added automatically if missing).
+        device: The device to load the graph onto (CPU or CUDA).
+
+    Returns:
+        A :class:`Graph` object that can be launched with :func:`capture_launch`.
+    """
+    device = runtime.get_device(device)
+    wrp_path = path if path.endswith(".wrp") else path + ".wrp"
+
+    device_type = 1 if device.is_cpu else 0
+    context = device.context if device.is_cuda else None
+
+    native_graph = runtime.core.wp_apic_load_graph(context, wrp_path.encode("utf-8"), device_type)
+    if not native_graph:
+        raise RuntimeError(f"Failed to load APIC graph from {wrp_path}: {runtime.get_error_string()}")
+
+    graph = Graph(device)
+    graph._native_graph = native_graph
+
+    # Populate param info
+    num_params = runtime.core.wp_apic_get_num_params(native_graph)
+    for i in range(num_params):
+        name = runtime.core.wp_apic_get_param_name(native_graph, i).decode("utf-8")
+        size = runtime.core.wp_apic_get_param_size(native_graph, name.encode("utf-8"))
+        graph._params[name] = {"size": size}
+
+    if device.is_cpu:
+        # Load .o modules via LLVM and resolve kernel function pointers
+        graph._llvm_handles = _apic_load_cpu_modules(native_graph, wrp_path)
+
+    return graph
+
+
+def _apic_load_cpu_modules(native_graph, wrp_path: str) -> list[str]:
+    """Load CPU modules from the _modules/ directory and register kernel function pointers.
+
+    Returns:
+        List of LLVM handle names that were loaded (for cleanup via wp_unload_obj).
+    """
+    if runtime.llvm is None:
+        raise RuntimeError(
+            "Loading CPU APIC graphs requires the warp-clang backend, but it is not available in this build."
+        )
+
+    base_name = wrp_path[:-4] if wrp_path.endswith(".wrp") else wrp_path
+    modules_dir = base_name + "_modules"
+
+    # Load all .o modules from the modules directory
+    loaded_handles = {}  # binary filename -> handle string
+    if os.path.isdir(modules_dir):
+        for filename in os.listdir(modules_dir):
+            if filename.endswith(".o"):
+                o_path = os.path.join(modules_dir, filename)
+                handle = f"wp_apic_{os.path.splitext(filename)[0]}"
+                if (
+                    runtime.llvm.wp_load_obj(
+                        o_path.encode("utf-8"),
+                        handle.encode("utf-8"),
+                        warp.config.legacy_cpu_linker,
+                    )
+                    != 0
+                ):
+                    raise RuntimeError(f"Failed to load CPU module: {o_path}")
+                # The module hash is embedded in the filename (e.g. wp_name_hash.o)
+                loaded_handles[filename] = handle
+
+    # Query kernel metadata from the loaded C++ graph and resolve function pointers
+    num_kernels = runtime.core.wp_apic_get_num_kernels(native_graph)
+
+    if not loaded_handles and num_kernels > 0:
+        raise RuntimeError(
+            f"No CPU modules found in {modules_dir}, but the graph contains {num_kernels} kernel(s). "
+            "Ensure the .wrp file and its _modules directory are intact."
+        )
+    for i in range(num_kernels):
+        kernel_key = runtime.core.wp_apic_get_kernel_key(native_graph, i)
+        if not kernel_key:
+            continue
+        module_hash = runtime.core.wp_apic_get_kernel_module_hash(native_graph, i)
+        module_binary_filename = runtime.core.wp_apic_get_kernel_module_binary_filename(native_graph, i)
+        forward_name = runtime.core.wp_apic_get_kernel_forward_name(native_graph, i)
+        backward_name = runtime.core.wp_apic_get_kernel_backward_name(native_graph, i)
+
+        if not forward_name:
+            continue
+
+        # Prefer the object file recorded for this kernel's module. Fall back
+        # to scanning all handles for compatibility with older metadata.
+        handles = None
+        if module_binary_filename:
+            handle = loaded_handles.get(module_binary_filename.decode("utf-8"))
+            if handle:
+                handles = (handle,)
+        if handles is None:
+            handles = loaded_handles.values()
+
+        forward_fn = 0
+        backward_fn = 0
+        for handle in handles:
+            fwd = runtime.llvm.wp_lookup(handle.encode("utf-8"), forward_name)
+            if fwd:
+                forward_fn = fwd
+                if backward_name:
+                    backward_fn = runtime.llvm.wp_lookup(handle.encode("utf-8"), backward_name)
+                break
+
+        if forward_fn:
+            runtime.core.wp_apic_register_loaded_cpu_kernel(
+                native_graph,
+                kernel_key,
+                module_hash,
+                ctypes.c_void_p(forward_fn),
+                ctypes.c_void_p(backward_fn) if backward_fn else None,
+            )
+
+    return list(loaded_handles.values())
+
+
+def _copy_caller_location() -> tuple[str, int] | tuple[None, None]:
+    """Return the filename and line of the first stack frame outside ``warp._src``.
+
+    Used to attribute ``verify_autograd_array_access`` warnings to the user's
+    call site; returns ``(None, None)`` if no such frame exists.
+    """
+    src_dir = os.path.dirname(__file__) + os.sep
+    frame = sys._getframe(1)
+    while frame is not None and frame.f_code.co_filename.startswith(src_dir):
+        frame = frame.f_back
+    if frame is None:
+        return None, None
+    return frame.f_code.co_filename, frame.f_lineno
+
+
 def copy(
     dest: warp.array,
     src: warp.array,
@@ -8880,9 +13215,9 @@ def copy(
     Args:
         dest: Destination array, must be at least as large as source buffer
         src: Source array
-        dest_offset: Element offset in the destination array
-        src_offset: Element offset in the source array
-        count: Number of array elements to copy (will copy all elements if set to 0)
+        dest_offset: Non-negative element offset in the destination array
+        src_offset: Non-negative element offset in the source array
+        count: Number of array elements to copy (must be non-negative; copies all elements if set to 0)
         stream: The stream on which to perform the copy
 
     The stream, if specified, can be from any device.  If the stream is omitted, then Warp selects a stream based on the following rules:
@@ -8890,14 +13225,40 @@ def copy(
     (2) Otherwise, if the source array is on a CUDA device, use the current stream on the source device.
 
     If neither source nor destination are on a CUDA device, no stream is used for the copy.
+
+    The source and destination arrays must have the same element size in bytes; a copy between arrays
+    whose element sizes differ raises an error.
+
+    When the source or destination is non-contiguous (e.g. a strided slice), ``dest_offset``, ``src_offset``, and
+    ``count`` are only supported for one-dimensional arrays; using them with multi-dimensional non-contiguous,
+    indexed, or Fabric arrays raises an error.
     """
     from warp._src.context import runtime  # noqa: PLC0415
 
     if not warp._src.types.is_array(src) or not warp._src.types.is_array(dest):
         raise RuntimeError("Copy source and destination must be arrays")
 
+    # Validate the offsets and count before any pointer arithmetic or device work.
+    # operator.index() accepts Python and NumPy integers and rejects non-integers
+    # (e.g. floats), matching how launch extents are validated elsewhere.
+    try:
+        src_offset = operator.index(src_offset)
+        dest_offset = operator.index(dest_offset)
+        count = operator.index(count)
+    except TypeError as e:
+        raise RuntimeError("Copy src_offset, dest_offset, and count must be integers") from e
+
+    if src_offset < 0:
+        raise RuntimeError(f"Source offset must be non-negative, got {src_offset}")
+
+    if dest_offset < 0:
+        raise RuntimeError(f"Destination offset must be non-negative, got {dest_offset}")
+
+    if count < 0:
+        raise RuntimeError(f"Copy count must be non-negative, got {count}")
+
     # backwards compatibility, if count is zero then copy entire src array
-    if count <= 0:
+    if count == 0:
         count = src.size
 
     if count == 0:
@@ -8909,6 +13270,33 @@ def copy(
             stream = dest.device.stream
         elif src.device.is_cuda:
             stream = src.device.stream
+
+    # APIC cannot reproduce a host-to-device (or peer) transfer into the captured
+    # device on replay: wp_memcpy_h2d / wp_memcpy_p2p are not recorded into the byte
+    # stream and the source is not retained, so a saved/replayed graph would leave the
+    # destination uninitialized. Reject rather than silently corrupt. (Same-device D2D
+    # is recorded; D2H is rejected separately below.)
+    if _get_apic_capture_for_device(dest.device) is not None and dest.device.is_cuda and src.device != dest.device:
+        raise NotImplementedError(
+            "APIC capture does not support host-to-device (or peer) copies into the "
+            "captured device during capture (e.g. wp.array(data=..., device='cuda') or "
+            "wp.copy() from a host array): the transfer is not recorded and cannot be "
+            "reproduced on replay. Allocate and initialize the array before the capture, "
+            "or populate it with a recorded kernel or fill_()."
+        )
+
+    # APIC cannot yet round-trip a device-to-host copy: wp_memcpy_d2h is not recorded
+    # into the byte stream, and the .wrp region model has no host-destination regions
+    # (capture_load allocates every region with cudaMalloc, and track_array ignores
+    # arrays whose device differs from the capture device). Reject loudly so a saved
+    # graph never silently omits the copy; full D2H support is a separate mixed
+    # host/device region design.
+    if _get_apic_capture_for_device(src.device) is not None and src.device.is_cuda and dest.device.is_cpu:
+        raise NotImplementedError(
+            "APIC capture does not yet support device-to-host wp.copy() during capture "
+            "(CUDA save/load has no host-destination region model yet); move the readback "
+            "outside the captured region."
+        )
 
     # Copying between different devices requires contiguous arrays.  If the arrays
     # are not contiguous, we must use temporary staging buffers for the transfer.
@@ -8949,6 +13337,13 @@ def copy(
             src = tmp
 
     if src.is_contiguous and dest.is_contiguous:
+        if warp._src.types.type_size_in_bytes(src.dtype) != warp._src.types.type_size_in_bytes(dest.dtype):
+            raise RuntimeError(
+                "Incompatible array data types: "
+                f"destination dtype={warp._src.types.type_repr(dest.dtype)}, "
+                f"source dtype={warp._src.types.type_repr(src.dtype)}"
+            )
+
         bytes_to_copy = count * warp._src.types.type_size_in_bytes(src.dtype)
 
         src_size_in_bytes = src.size * warp._src.types.type_size_in_bytes(src.dtype)
@@ -8970,6 +13365,11 @@ def copy(
                 f"Trying to copy source buffer with size ({bytes_to_copy}) to offset ({dst_offset_in_bytes}) is larger than destination size ({dst_size_in_bytes})"
             )
 
+        # Track arrays for APIC recording (so C++ hooks can resolve pointers to region IDs)
+        if runtime._apic_capture is not None:
+            runtime._apic_capture.track_array(src)
+            runtime._apic_capture.track_array(dest)
+
         if dest.device.is_cuda:
             if src.device.is_cuda:
                 if src.device == dest.device:
@@ -8980,6 +13380,17 @@ def copy(
                     result = runtime.core.wp_memcpy_p2p(
                         dest.device.context, dst_ptr, src.device.context, src_ptr, bytes_to_copy, stream.cuda_stream
                     )
+                    # Order src.device.stream after the peer copy.  If src is a staging buffer
+                    # created above via src.contiguous(), its Python reference dies when this
+                    # function returns, triggering cudaFreeAsync on src.device's null stream.
+                    # That free is only ordered against src.device's streams, not against the
+                    # peer DMA pending on `stream` (the dest device's stream), so without this
+                    # barrier the src mempool can recycle the buffer while the DMA is still
+                    # reading it.  The race is easiest to hit when P2P is not available, because
+                    # cuMemcpyPeerAsync then stages through host memory and widens the window
+                    # between enqueue and the device-side read.
+                    if stream != src.device.stream:
+                        src.device.stream.wait_stream(stream)
             else:
                 result = runtime.core.wp_memcpy_h2d(
                     dest.device.context, dst_ptr, src_ptr, bytes_to_copy, stream.cuda_stream
@@ -8998,30 +13409,78 @@ def copy(
     else:
         # handle non-contiguous arrays
 
-        if src.shape != dest.shape:
-            raise RuntimeError("Incompatible array shapes")
+        # Apply the element offsets and count by slicing into strided views.  The
+        # contiguous path above handles them via flat pointer arithmetic, but the
+        # native non-contiguous copy walks the full array shape and would
+        # otherwise ignore them.  The test below is True whenever the copy does
+        # not span the full extent of *both* arrays (note count has been
+        # defaulted to src.size above); a full-array copy of equally-shaped arrays
+        # leaves the historical behavior (and the gradient recursion) unchanged.
+        src_nc = src
+        dest_nc = dest
+        if src_offset != 0 or dest_offset != 0 or count != src.size or count != dest.size:
+            if not isinstance(src, warp.array) or not isinstance(dest, warp.array):
+                raise RuntimeError(
+                    "dest_offset, src_offset, and count are not supported when copying to/from "
+                    "non-contiguous indexed or Fabric arrays"
+                )
+            if src.ndim != 1 or dest.ndim != 1:
+                raise RuntimeError(
+                    "dest_offset, src_offset, and count are only supported for 1-D non-contiguous arrays"
+                )
+            if src_offset + count > src.size:
+                raise RuntimeError(
+                    f"Trying to copy a range of {count} element(s) from source offset ({src_offset}) "
+                    f"exceeds the source size ({src.size})"
+                )
+            if dest_offset + count > dest.size:
+                raise RuntimeError(
+                    f"Trying to copy a range of {count} element(s) to destination offset ({dest_offset}) "
+                    f"exceeds the destination size ({dest.size})"
+                )
+            src_nc = src[src_offset : src_offset + count]
+            dest_nc = dest[dest_offset : dest_offset + count]
 
-        src_elem_size = warp._src.types.type_size_in_bytes(src.dtype)
-        dst_elem_size = warp._src.types.type_size_in_bytes(dest.dtype)
+        if src_nc.shape != dest_nc.shape:
+            raise RuntimeError(
+                f"Incompatible array shapes: destination shape={dest_nc.shape}, source shape={src_nc.shape}"
+            )
+
+        src_elem_size = warp._src.types.type_size_in_bytes(src_nc.dtype)
+        dst_elem_size = warp._src.types.type_size_in_bytes(dest_nc.dtype)
 
         if src_elem_size != dst_elem_size:
-            raise RuntimeError("Incompatible array data types")
+            raise RuntimeError(
+                "Incompatible array data types: "
+                f"destination dtype={warp._src.types.type_repr(dest_nc.dtype)}, "
+                f"source dtype={warp._src.types.type_repr(src_nc.dtype)}"
+            )
 
         # can't copy to/from fabric arrays of arrays, because they are jagged arrays of arbitrary lengths
         # TODO?
-        if (isinstance(src, (warp.fabricarray, warp.indexedfabricarray)) and src.ndim > 1) or (
-            isinstance(dest, (warp.fabricarray, warp.indexedfabricarray)) and dest.ndim > 1
+        if (isinstance(src_nc, (warp.fabricarray, warp.indexedfabricarray)) and src_nc.ndim > 1) or (
+            isinstance(dest_nc, (warp.fabricarray, warp.indexedfabricarray)) and dest_nc.ndim > 1
         ):
             raise RuntimeError("Copying to/from Fabric arrays of arrays is not supported")
 
-        src_desc = src.__ctype__()
-        dst_desc = dest.__ctype__()
+        src_desc = src_nc.__ctype__()
+        dst_desc = dest_nc.__ctype__()
         src_ptr = ctypes.pointer(src_desc)
         dst_ptr = ctypes.pointer(dst_desc)
-        src_type = warp._src.types.array_type_id(src)
-        dst_type = warp._src.types.array_type_id(dest)
+        src_type = warp._src.types.array_type_id(src_nc)
+        dst_type = warp._src.types.array_type_id(dest_nc)
 
         if dest.device.is_cuda:
+            # The non-contiguous device copy path (wp_array_copy_device) launches copy
+            # kernels but does not record into the APIC byte stream yet, so a saved graph
+            # would silently drop it. Surface the limitation now (mirrors the CPU guard
+            # below) instead of producing wrong output at replay.
+            if _get_apic_capture_for_device(dest.device) is not None:
+                raise NotImplementedError(
+                    "APIC capture does not yet support wp.copy() between non-contiguous CUDA arrays "
+                    "(strided / indexed / fabric); copy the underlying contiguous arrays first or "
+                    "move the copy outside the capture."
+                )
             # This work involves a kernel launch, so it must run on the destination device.
             # If the copy stream is different, we need to synchronize it.
             if stream == dest.device.stream:
@@ -9035,6 +13494,16 @@ def copy(
                 )
                 stream.wait_stream(dest.device.stream)
         else:
+            # The non-contiguous host copy path (wp_array_copy_host) does not
+            # record into the APIC byte stream yet, so it would silently
+            # execute once at capture time and never replay. Surface the
+            # limitation now instead of producing wrong output at replay.
+            if _get_apic_capture_for_device(dest.device) is not None:
+                raise NotImplementedError(
+                    "APIC capture does not yet support wp.copy() between non-contiguous CPU arrays "
+                    "(strided / indexed / fabric); copy the underlying contiguous arrays first or "
+                    "move the copy outside the capture."
+                )
             result = runtime.core.wp_array_copy_host(dst_ptr, src_ptr, dst_type, src_type, src_elem_size)
 
         if not result:
@@ -9047,26 +13516,145 @@ def copy(
         if runtime.tape:
             runtime.tape.record_func(
                 backward=lambda: adj_copy(
-                    dest.grad, src.grad, dest_offset=dest_offset, src_offset=src_offset, count=count, stream=stream
+                    dest.grad,
+                    src.grad,
+                    dest_offset=dest_offset,
+                    src_offset=src_offset,
+                    count=count,
+                    stream=stream,
+                    # resolved at backward time so later changes to the flag are honored
+                    dest_retain_grad=dest.retain_grad,
                 ),
                 arrays=[dest, src],
             )
             if warp.config.verify_autograd_array_access:
-                dest.mark_write()
+                if dest._is_read:
+                    # only pay for the stack walk when a warning will fire
+                    filename, lineno = _copy_caller_location()
+                    if filename is not None:
+                        dest.mark_write(operation="an array copy", filename=filename, lineno=lineno)
+                    else:
+                        dest.mark_write()
                 src.mark_read()
 
 
+def _address_ranges_overlap(a: warp.array, b: warp.array) -> bool:
+    """Return whether the byte extents of two array views may overlap.
+
+    Conservative: views that interleave without actually colliding, and views
+    with non-positive strides (broadcast or reversed), are reported as
+    overlapping so they route to the byte-copy adjoint.
+    """
+    for arr in (a, b):
+        if any(st <= 0 for st in arr.strides):
+            return True
+
+    def byte_range(arr):
+        """Return the half-open byte interval spanned by the view."""
+        last = sum((s - 1) * st for s, st in zip(arr.shape, arr.strides, strict=True))
+        return arr.ptr, arr.ptr + last + warp._src.types.type_size_in_bytes(arr.dtype)
+
+    a_lo, a_hi = byte_range(a)
+    b_lo, b_hi = byte_range(b)
+    return a_lo < b_hi and b_lo < a_hi
+
+
+def _launch_adj_copy_add(a: warp.array, b: warp.array):
+    """Add ``b`` elementwise into ``a`` using ``wp.map()``'s generated-kernel cache.
+
+    Launched explicitly so the launch is never recorded onto an active tape
+    (a nested backward pass must not append operations to an outer tape).
+    """
+    from warp._src.utils import map as _map  # noqa: PLC0415 (utils imports context at module level)
+
+    add_kernel = _map(warp.add, a, b, out=a, return_kernel=True)
+    launch(add_kernel, dim=a.shape, inputs=[a, b], outputs=[a], device=a.device, record_tape=False)
+
+
+def _resolve_adj_copy_windows(adj_src: warp.array, adj_dest: warp.array, dest_offset: int, src_offset: int, count: int):
+    """Resolve the copied window on each adjoint as a pair of views, or ``None``.
+
+    The adjoint kernel indexes logically, so strided views work directly; ``copy()``
+    constrains the possible windows to what the views can express: flat element
+    offsets on contiguous arrays, logical element offsets on 1D arrays, and
+    full-array copies only when a multi-dimensional array is non-contiguous.
+    """
+    if adj_src.is_contiguous and adj_dest.is_contiguous:
+        return (
+            adj_src.flatten()[src_offset : src_offset + count],
+            adj_dest.flatten()[dest_offset : dest_offset + count],
+        )
+    if adj_src.ndim == 1 and adj_dest.ndim == 1:
+        return adj_src[src_offset : src_offset + count], adj_dest[dest_offset : dest_offset + count]
+    if adj_src.shape == adj_dest.shape:
+        return adj_src, adj_dest
+    return None
+
+
 def adj_copy(
-    adj_dest: warp.array, adj_src: warp.array, dest_offset: int, src_offset: int, count: int, stream: Stream = None
+    adj_dest: warp.array,
+    adj_src: warp.array,
+    dest_offset: int,
+    src_offset: int,
+    count: int,
+    stream: Stream = None,
+    dest_retain_grad: bool = False,
 ):
     """Copy adjoint operation for wp.copy() calls on the tape.
+
+    For same-device, non-overlapping copies of addable numeric dtypes whose recorded
+    stream (if any) belongs to that device, the adjoint accumulates the destination
+    region's adjoint into the source region's adjoint (the source may have other
+    consumers whose contributions land first in the reverse pass and must not be
+    overwritten) and then consumes (zeroes) the destination region, matching
+    kernel-adjoint final-write-wins semantics; destinations with ``retain_grad=True``
+    keep their gradient.
+
+    All other copies — cross-device, struct/boolean or reinterpreting dtypes,
+    overlapping regions, or streams from another device — keep the previous
+    byte-copy adjoint (overwrite the source region's adjoint, no consumption).
+    Extending accumulation and consumption to those cases is deferred to
+    follow-up work.
 
     Args:
         adj_dest: Destination array adjoint
         adj_src: Source array adjoint
+        dest_offset: Element offset of the copied region in the destination array
+        src_offset: Element offset of the copied region in the source array
+        count: Number of elements the forward copy transferred; a zero count is a
+          no-op (the recording call site resolves copy()'s full-copy default before
+          recording)
         stream: The stream on which the copy was performed in the forward pass
+        dest_retain_grad: Whether the destination array retains its gradient
+          (``retain_grad=True``), which skips zeroing the destination gradient after
+          propagation on the accumulation path
     """
-    copy(adj_src, adj_dest, dest_offset=dest_offset, src_offset=src_offset, count=count, stream=stream)
+    if adj_src.size == 0 or count == 0:
+        return
+
+    if (
+        adj_src.device == adj_dest.device
+        and (stream is None or stream.device == adj_src.device)
+        # addable value dtypes only; wp.add has no overloads for bool scalars/composites
+        and warp._src.types.type_is_value(adj_src.dtype)
+        and warp._src.types.type_scalar_type(adj_src.dtype) not in (bool, warp._src.types.bool)
+        # types_equal, not identity: vector dtypes are not interned across spellings
+        and warp._src.types.types_equal(adj_src.dtype, adj_dest.dtype)
+    ):
+        regions = _resolve_adj_copy_windows(adj_src, adj_dest, dest_offset, src_offset, count)
+        if regions is not None and not _address_ranges_overlap(*regions):
+            src_region, dest_region = regions
+            # ScopedStream events order the add and the zeroing against the rest of
+            # the backward pass when the copy was recorded on a non-current stream
+            scope_stream = stream if stream is not None and stream is not adj_src.device.stream else None
+            with warp.ScopedStream(scope_stream, sync_enter=True, sync_exit=True):
+                _launch_adj_copy_add(src_region, dest_region)
+                if not dest_retain_grad:
+                    dest_region.zero_()
+            return
+
+    # offsets swapped relative to the forward call
+    copy(adj_src, adj_dest, dest_offset=src_offset, src_offset=dest_offset, count=count, stream=stream)
 
 
 def type_str(t):
@@ -9074,8 +13662,8 @@ def type_str(t):
         return "None"
     elif t == Any:
         return "Any"
-    elif t == Callable:
-        return "Callable"
+    elif warp._src.types.is_warp_function_annotation(t):
+        return "Function"
     elif isinstance(t, int):
         return f"Literal[{t}]"
     elif isinstance(t, (list, tuple)):
@@ -9097,11 +13685,11 @@ def type_str(t):
 
         # for generic vector / matrix type use a Generic type hint (dtype-first order)
         if generic_type == warp._src.types.Vector:
-            return f"Vector[{type_str(t._wp_scalar_type_)},{type_str(t._wp_type_params_[0])}]"
+            return f"Vector[{type_str(t._wp_scalar_type_)}, {type_str(t._wp_type_params_[0])}]"
         elif generic_type == warp._src.types.Quaternion:
             return f"Quaternion[{type_str(t._wp_scalar_type_)}]"
         elif generic_type == warp._src.types.Matrix:
-            return f"Matrix[{type_str(t._wp_scalar_type_)},{type_str(t._wp_type_params_[0])},{type_str(t._wp_type_params_[1])}]"
+            return f"Matrix[{type_str(t._wp_scalar_type_)}, {type_str(t._wp_type_params_[0])}, {type_str(t._wp_type_params_[1])}]"
         elif generic_type == warp._src.types.Transformation:
             return f"Transformation[{type_str(t._wp_scalar_type_)}]"
 
@@ -9117,7 +13705,11 @@ def type_str(t):
     elif t is Ellipsis:
         return "..."
     elif warp._src.types.is_tile(t):
-        return f"Tile[{type_str(t.dtype)},{type_str(t.shape)}]"
+        return f"Tile[{type_str(t.dtype)}, {type_str(t.shape)}]"
+    elif warp._src.types.is_tile_stack(t):
+        return f"TileStack[{type_str(t.dtype)}, {type_str(t.capacity)}]"
+    elif warp._src.types.type_is_hash_grid_query(t):
+        return t._wp_public_name_
 
     return t.__name__
 
@@ -9284,8 +13876,6 @@ def export_functions_rst(file):  # pragma: no cover
         ("mesh_query_point", "MeshQueryPoint"),
         ("mesh_query_ray", "MeshQueryRay"),
         ("hash_grid_query", "HashGridQuery"),
-        ("hash_grid_query", "HashGridQueryH"),
-        ("hash_grid_query", "HashGridQueryD"),
     )
 
     for k, g in groups.items():
@@ -9460,25 +14050,88 @@ def export_stubs(file):  # pragma: no cover
         file=file,
     )
     print("", file=file)
+    print("import builtins as _builtins", file=file)
     print("from collections.abc import Callable, Sequence", file=file)
-    print("from typing import Any", file=file)
-    print("from typing import TypeVar", file=file)
-    print("from typing import Generic", file=file)
-    print("from typing import Literal", file=file)
+    print("from typing import Any, Generic, Literal, TypeVar", file=file)
     print("from typing import overload as over", file=file)
     print(file=file)
-    # Import builtins with underscore prefix to avoid re-exporting (PEP 484).
-    # This is needed because warp._src.types.bool shadows Python's bool.
-    print("import builtins as _builtins", file=file)
-    print(file=file)
-
-    # Import Int/Scalar/Float TypeVars from types.py. Their constraints are defined
-    # so that Int ⊂ Scalar and Float ⊂ Scalar, which lets mypy accept Vector[Int, Any]
-    # and Vector[Float, Any] when Vector is Generic[Scalar, Length].
+    print("from warp._src.types import Float as Float", file=file)
     print("from warp._src.types import Int as Int", file=file)
     print("from warp._src.types import Scalar as Scalar", file=file)
-    print("from warp._src.types import Float as Float", file=file)
 
+    # =========================================================================
+    # Step 2b: Pre-classify __init__.py lines into imports vs. other content
+    # =========================================================================
+    # Pattern to match: "from module import name as name" or "from module import name"
+    import_pattern = re.compile(r"from\s+(\S+)\s+import\s+(\w+)(?:\s+as\s+(\w+))?")
+
+    # Types that will have class stubs generated below (skip their imports to avoid duplicates).
+    # Uses vector_types from warp._src.types, excluding spatial types which don't get class stubs.
+    class_stub_types = {t.__name__ for t in warp._src.types.vector_types if not t.__name__.startswith("spatial_")}
+
+    # Type aliases already imported in the header (skip to avoid duplicates) or undesired
+    skip_imported_types = {"Int", "Float", "Scalar", "_register_module_source"}
+
+    init_lines = init_content.split("\n")
+    init_import_lines = []
+    init_other_lines = []
+
+    skip_runtime_dunder_getattr = False
+    for line in init_lines:
+        if skip_runtime_dunder_getattr:
+            if line and not line[0].isspace():
+                skip_runtime_dunder_getattr = False
+            else:
+                continue
+
+        if line.startswith("#"):
+            continue  # Skip comment lines from __init__.py
+
+        if line.startswith("def __getattr__("):
+            skip_runtime_dunder_getattr = True
+            continue
+
+        if line.startswith("_register_module_source("):
+            continue
+
+        # Check if this line is a top-level import statement (no leading whitespace).
+        # Indented imports inside function bodies (e.g., in __getattr__) are not top-level imports.
+        is_top_level = not line or not line[0].isspace()
+        is_import = is_top_level and (import_pattern.search(line) or line.startswith("import ") or "import *" in line)
+
+        if is_import:
+            import_line = line
+            match = import_pattern.search(line)
+            if match:
+                original_name = match.group(2)
+                alias_name = match.group(3) if match.group(3) else original_name
+                if alias_name in function_conflicts:
+                    # Skip this import - we'll generate merged stubs later
+                    init_other_lines.append(f"# Skipped: {line.strip()} (merged stubs generated below)")
+                    continue
+                if alias_name in prefer_builtin:
+                    # Skip this import - kernel builtin stubs are preferred
+                    init_other_lines.append(f"# Skipped: {line.strip()} (kernel builtin stubs preferred)")
+                    continue
+                if alias_name in class_stub_types:
+                    # Skip this import - class stubs are generated below
+                    continue
+                if alias_name in skip_imported_types:
+                    # Skip this import - already imported in header for generic class definitions or undesired
+                    continue
+            init_import_lines.append(import_line)
+        else:
+            init_other_lines.append(line)
+
+    # Emit __init__.py import lines right after the header imports (before TypeVars/class stubs)
+    # so that all module-level imports appear at the top of the stub file (avoids E402).
+    print(file=file)
+    for line in init_import_lines:
+        print(line, file=file)
+
+    # =========================================================================
+    # Step 2c/2d: TypeVar declarations and Generic class stubs
+    # =========================================================================
     # type hints, these need to be mirrored into the stubs file
     print('Length = TypeVar("Length", bound=int)', file=file)
     print('Rows = TypeVar("Rows", bound=int)', file=file)
@@ -9487,6 +14140,7 @@ def export_stubs(file):  # pragma: no cover
     # NDim uses PEP 696 default so type checkers accept both array[dtype] and array[dtype, ndim]
     print('NDim = TypeVar("NDim", bound=int, default=int)', file=file)
     print('Shape = TypeVar("Shape")', file=file)
+    print('Capacity = TypeVar("Capacity", bound=int)', file=file)
 
     # Generic type stubs - must be proper class definitions, not type alias assignments.
     # Using "class Foo(Generic[...]): ..." syntax makes these valid types for Mypy.
@@ -9498,48 +14152,38 @@ def export_stubs(file):  # pragma: no cover
     print("class FabricArray(Generic[DType, NDim]): ...", file=file)
     print("class IndexedFabricArray(Generic[DType, NDim]): ...", file=file)
     print("class Tile(Generic[DType, Shape]): ...", file=file)
+    print("class TileStack(Generic[DType, Capacity]): ...", file=file)
 
     # =========================================================================
-    # Step 3: Copy __init__.py, but skip re-exports for function conflicts
+    # Step 3: Emit __init__.py non-import lines (docstring, __version__, __getattr__, etc.)
     # =========================================================================
-    # Pattern to match: "from module import name as name" or "from module import name"
-    import_pattern = re.compile(r"from\s+\S+\s+import\s+(\w+)(?:\s+as\s+(\w+))?")
-
-    # Types that will have class stubs generated below (skip their imports to avoid duplicates).
-    # Uses vector_types from warp._src.types, excluding spatial types which don't get class stubs.
-    class_stub_types = {t.__name__ for t in warp._src.types.vector_types if not t.__name__.startswith("spatial_")}
-
-    # Type aliases already imported in the header (skip to avoid duplicates)
-    header_imported_types = {"Int", "Float", "Scalar"}
-
-    init_lines = init_content.split("\n")
-    for line in init_lines:
-        if line.startswith("#"):
-            continue  # Skip comment lines
-
-        # Check if this line imports a symbol we handle specially
-        match = import_pattern.search(line)
-        if match:
-            original_name = match.group(1)
-            alias_name = match.group(2) if match.group(2) else original_name
-            if alias_name in function_conflicts:
-                # Skip this import - we'll generate merged stubs later
-                print(f"# Skipped: {line.strip()} (merged stubs generated below)", file=file)
+    prev_blank = False
+    for line in init_other_lines:
+        if not line.strip():
+            if prev_blank:
                 continue
-            if alias_name in prefer_builtin:
-                # Skip this import - kernel builtin stubs are preferred
-                print(f"# Skipped: {line.strip()} (kernel builtin stubs preferred)", file=file)
-                continue
-            if alias_name in class_stub_types:
-                # Skip this import - class stubs are generated below
-                continue
-            if alias_name in header_imported_types:
-                # Skip this import - already imported in header for generic class definitions
-                continue
-
+            prev_blank = True
+        else:
+            prev_blank = False
         print(line, file=file)
 
     print(file=file)
+
+    # Line-length limit matching pyproject.toml [tool.ruff] line-length.
+    _LINE_LENGTH = 120
+
+    def _write_def(name, args, return_str, indent=""):
+        """Write a def line, wrapping one-param-per-line if it exceeds _LINE_LENGTH."""
+        args_str = ", ".join(args)
+        line = f"{indent}def {name}({args_str}){return_str}:"
+        if len(line) <= _LINE_LENGTH:
+            print(line, file=file)
+        else:
+            inner = indent + "    "
+            print(f"{indent}def {name}(", file=file)
+            for arg in args:
+                print(f"{inner}{arg},", file=file)
+            print(f"{indent}){return_str}:", file=file)
 
     def get_return_type_str(f):
         """Get the return type string for a builtin function."""
@@ -9556,21 +14200,20 @@ def export_stubs(file):  # pragma: no cover
             return
 
         if type_overrides:
-            args = ", ".join(
+            args = [
                 f"{k}: {type_overrides[k]}" if k in type_overrides else f"{k}: {type_str(v)}"
                 for k, v in f.input_types.items()
-            )
+            ]
         else:
-            args = ", ".join(f"{k}: {type_str(v)}" for k, v in f.input_types.items())
+            args = [f"{k}: {type_str(v)}" for k, v in f.input_types.items()]
         rt_str = get_return_type_str(f)
         return_str = f" -> {rt_str}"
 
         if use_overload:
             print("@over", file=file)
-        print(f"def {f.key}({args}){return_str}:", file=file)
-        print(f'    """{f.doc}', file=file)
-        print('    """', file=file)
-        print("    ...\n\n", file=file)
+        _write_def(f.key, args, return_str)
+        print(f'    """{f.doc.rstrip()}"""', file=file)
+        print("    ...\n", file=file)
 
     def add_merged_builtin_function_stub(overloads):
         """Generate a single stub with union return type for overloads with identical input_types.
@@ -9583,7 +14226,7 @@ def export_stubs(file):  # pragma: no cover
 
         # Warn if doc strings differ
         if not all(f.doc == first.doc for f in overloads):
-            warp._src.utils.warn(
+            log_warning(
                 f"Merging overloads for '{first.key}' with differing docstrings. "
                 "Consider aligning docstrings for consistency.",
                 stacklevel=3,
@@ -9598,12 +14241,11 @@ def export_stubs(file):  # pragma: no cover
                 seen.add(rt_str)
                 return_types.append(rt_str)
 
-        args = ", ".join(f"{k}: {type_str(v)}" for k, v in first.input_types.items())
+        args = [f"{k}: {type_str(v)}" for k, v in first.input_types.items()]
         return_str = " -> " + " | ".join(return_types) if return_types else ""
-        print(f"def {first.key}({args}){return_str}:", file=file)
-        print(f'    """{first.doc}', file=file)
-        print('    """', file=file)
-        print("    ...\n\n", file=file)
+        _write_def(first.key, args, return_str)
+        print(f'    """{first.doc.rstrip()}"""', file=file)
+        print("    ...\n", file=file)
 
     def add_vector_type_stub(cls, label):
         cls_name = cls.__name__
@@ -9612,30 +14254,30 @@ def export_stubs(file):  # pragma: no cover
         print(f"class {cls_name}:", file=file)
 
         print("    @over", file=file)
-        print("    def __init__(self) -> None:", file=file)
+        _write_def("__init__", ["self"], " -> None", indent="    ")
         print(f'        """Construct a zero-initialized {label}."""', file=file)
-        print("        ...\n\n", file=file)
+        print("        ...\n", file=file)
 
         print("    @over", file=file)
-        print(f"    def __init__(self, other: {cls_name}) -> None:", file=file)
+        _write_def("__init__", ["self", f"other: {cls_name}"], " -> None", indent="    ")
         print(f'        """Construct a {label} by copy."""', file=file)
-        print("        ...\n\n", file=file)
+        print("        ...\n", file=file)
 
-        args = ", ".join(f"{x}: {scalar_type_name}" for x in "xyzw"[: cls._length_])
+        args = ["self"] + [f"{x}: {scalar_type_name}" for x in "xyzw"[: cls._length_]]
         print("    @over", file=file)
-        print(f"    def __init__(self, {args}) -> None:", file=file)
+        _write_def("__init__", args, " -> None", indent="    ")
         print(f'        """Construct a {label} from its component values."""', file=file)
-        print("        ...\n\n", file=file)
+        print("        ...\n", file=file)
 
         print("    @over", file=file)
-        print(f"    def __init__(self, args: Sequence[{scalar_type_name}]) -> None:", file=file)
+        _write_def("__init__", ["self", f"args: Sequence[{scalar_type_name}]"], " -> None", indent="    ")
         print(f'        """Construct a {label} from a sequence of values."""', file=file)
-        print("        ...\n\n", file=file)
+        print("        ...\n", file=file)
 
         print("    @over", file=file)
-        print(f"    def __init__(self, value: {scalar_type_name}) -> None:", file=file)
+        _write_def("__init__", ["self", f"value: {scalar_type_name}"], " -> None", indent="    ")
         print(f'        """Construct a {label} filled with a value."""', file=file)
-        print("        ...\n\n", file=file)
+        print("        ...\n", file=file)
 
     def add_matrix_type_stub(cls, label):
         cls_name = cls.__name__
@@ -9645,36 +14287,36 @@ def export_stubs(file):  # pragma: no cover
         print(f"class {cls_name}:", file=file)
 
         print("    @over", file=file)
-        print("    def __init__(self) -> None:", file=file)
+        _write_def("__init__", ["self"], " -> None", indent="    ")
         print(f'        """Construct a zero-initialized {label}."""', file=file)
-        print("        ...\n\n", file=file)
+        print("        ...\n", file=file)
 
         print("    @over", file=file)
-        print(f"    def __init__(self, other: {cls_name}) -> None:", file=file)
+        _write_def("__init__", ["self", f"other: {cls_name}"], " -> None", indent="    ")
         print(f'        """Construct a {label} by copy."""', file=file)
-        print("        ...\n\n", file=file)
+        print("        ...\n", file=file)
 
-        args = ", ".join(f"m{i}{j}: {scalar_type_name}" for i in range(cls._shape_[0]) for j in range(cls._shape_[1]))
+        args = ["self"] + [f"m{i}{j}: {scalar_type_name}" for i in range(cls._shape_[0]) for j in range(cls._shape_[1])]
         print("    @over", file=file)
-        print(f"    def __init__(self, {args}) -> None:", file=file)
+        _write_def("__init__", args, " -> None", indent="    ")
         print(f'        """Construct a {label} from its component values."""', file=file)
-        print("        ...\n\n", file=file)
+        print("        ...\n", file=file)
 
-        args = ", ".join(f"v{i}: vec{cls._shape_[0]}{scalar_short_name}" for i in range(cls._shape_[0]))
+        args = ["self"] + [f"v{i}: vec{cls._shape_[0]}{scalar_short_name}" for i in range(cls._shape_[0])]
         print("    @over", file=file)
-        print(f"    def __init__(self, {args}) -> None:", file=file)
+        _write_def("__init__", args, " -> None", indent="    ")
         print(f'        """Construct a {label} from its row vectors."""', file=file)
-        print("        ...\n\n", file=file)
+        print("        ...\n", file=file)
 
         print("    @over", file=file)
-        print(f"    def __init__(self, args: Sequence[{scalar_type_name}]) -> None:", file=file)
+        _write_def("__init__", ["self", f"args: Sequence[{scalar_type_name}]"], " -> None", indent="    ")
         print(f'        """Construct a {label} from a sequence of values."""', file=file)
-        print("        ...\n\n", file=file)
+        print("        ...\n", file=file)
 
         print("    @over", file=file)
-        print(f"    def __init__(self, value: {scalar_type_name}) -> None:", file=file)
+        _write_def("__init__", ["self", f"value: {scalar_type_name}"], " -> None", indent="    ")
         print(f'        """Construct a {label} filled with a value."""', file=file)
-        print("        ...\n\n", file=file)
+        print("        ...\n", file=file)
 
     def add_transform_type_stub(cls, label):
         cls_name = cls.__name__
@@ -9684,41 +14326,49 @@ def export_stubs(file):  # pragma: no cover
         print(f"class {cls_name}:", file=file)
 
         print("    @over", file=file)
-        print("    def __init__(self) -> None:", file=file)
+        _write_def("__init__", ["self"], " -> None", indent="    ")
         print(f'        """Construct a zero-initialized {label}."""', file=file)
-        print("        ...\n\n", file=file)
+        print("        ...\n", file=file)
 
         print("    @over", file=file)
-        print(f"    def __init__(self, other: {cls_name}) -> None:", file=file)
+        _write_def("__init__", ["self", f"other: {cls_name}"], " -> None", indent="    ")
         print(f'        """Construct a {label} by copy."""', file=file)
-        print("        ...\n\n", file=file)
+        print("        ...\n", file=file)
 
         print("    @over", file=file)
-        print(f"    def __init__(self, p: vec3{scalar_short_name}, q: quat{scalar_short_name}) -> None:", file=file)
+        _write_def(
+            "__init__",
+            ["self", f"p: vec3{scalar_short_name}", f"q: quat{scalar_short_name}"],
+            " -> None",
+            indent="    ",
+        )
         print(f'        """Construct a {label} from its p and q components."""', file=file)
-        print("        ...\n\n", file=file)
+        print("        ...\n", file=file)
 
-        args = ()
-        args += tuple(f"p{x}: {scalar_type_name}" for x in "xyz")
-        args += tuple(f"q{x}: {scalar_type_name}" for x in "xyzw")
-        args = ", ".join(args)
+        args = [
+            "self",
+            *[f"p{x}: {scalar_type_name}" for x in "xyz"],
+            *[f"q{x}: {scalar_type_name}" for x in "xyzw"],
+        ]
         print("    @over", file=file)
-        print(f"    def __init__(self, {args}) -> None:", file=file)
+        _write_def("__init__", args, " -> None", indent="    ")
         print(f'        """Construct a {label} from its component values."""', file=file)
-        print("        ...\n\n", file=file)
+        print("        ...\n", file=file)
 
         print("    @over", file=file)
-        print(
-            f"    def __init__(self, p: Sequence[{scalar_type_name}], q: Sequence[{scalar_type_name}]) -> None:",
-            file=file,
+        _write_def(
+            "__init__",
+            ["self", f"p: Sequence[{scalar_type_name}]", f"q: Sequence[{scalar_type_name}]"],
+            " -> None",
+            indent="    ",
         )
         print(f'        """Construct a {label} from two sequences of values."""', file=file)
-        print("        ...\n\n", file=file)
+        print("        ...\n", file=file)
 
         print("    @over", file=file)
-        print(f"    def __init__(self, value: {scalar_type_name}) -> None:", file=file)
+        _write_def("__init__", ["self", f"value: {scalar_type_name}"], " -> None", indent="    ")
         print(f'        """Construct a {label} filled with a value."""', file=file)
-        print("        ...\n\n", file=file)
+        print("        ...\n", file=file)
 
     # Vector types.
     suffixes = ("h", "f", "d", "b", "ub", "s", "us", "i", "ui", "l", "ul")
@@ -9766,20 +14416,6 @@ def export_stubs(file):  # pragma: no cover
         s = re.sub(r"\bbool\b", "_builtins.bool", s)
         return s
 
-    def format_signature(func) -> str | None:
-        """Format function signature for stubs with unquoted type annotations."""
-        try:
-            sig = str(inspect.signature(func))
-        except (ValueError, TypeError):
-            return None
-        # Remove quotes around type annotations (PEP 563 stringified annotations)
-        sig = re.sub(r": '([^']+)'", r": \1", sig)
-        sig = re.sub(r" -> '([^']+)'", r" -> \1", sig)
-        # Fix <class 'X'> -> X for type defaults
-        sig = re.sub(r"<class '([^']+)'>", r"\1", sig)
-        # Clean up module prefixes and bool shadowing
-        return format_annotation(sig)
-
     if function_conflicts:
         print("\n# " + "=" * 70, file=file)
         print("# Merged stubs for symbols with both Python API and kernel-scope versions", file=file)
@@ -9790,9 +14426,36 @@ def export_stubs(file):  # pragma: no cover
         builtin = builtin_functions[name]
 
         # Python API overload
-        if sig_str := format_signature(python_func):
+        try:
+            sig = inspect.signature(python_func)
+        except (ValueError, TypeError):
+            sig = None
+        if sig is not None:
+            params = []
+            for pname, param in sig.parameters.items():
+                if param.kind == inspect.Parameter.VAR_POSITIONAL:
+                    s = f"*{pname}"
+                elif param.kind == inspect.Parameter.VAR_KEYWORD:
+                    s = f"**{pname}"
+                else:
+                    s = pname
+                if param.annotation is not inspect.Parameter.empty:
+                    s += f": {format_annotation(param.annotation)}"
+                if param.default is not inspect.Parameter.empty:
+                    if isinstance(param.default, (type, str)):
+                        default_str = format_annotation(param.default)
+                    else:
+                        default_str = repr(param.default)
+                    s += f" = {default_str}"
+                params.append(s)
+            ret = ""
+            if sig.return_annotation is not inspect.Parameter.empty:
+                ret = f" -> {format_annotation(sig.return_annotation)}"
             doc = (python_func.__doc__ or "").strip().split("\n")[0] or "Python API version."
-            print(f'@over\ndef {name}{sig_str}:\n    """{doc}"""\n    ...\n', file=file)
+            print("@over", file=file)
+            _write_def(name, params, ret)
+            print(f'    """{doc}"""', file=file)
+            print("    ...\n", file=file)
 
         # Kernel-scope overloads
         for f in getattr(builtin, "overloads", [builtin]):
@@ -9844,6 +14507,23 @@ def export_stubs(file):  # pragma: no cover
                     continue
 
             result.append((f, None))
+
+        # After public type rendering, distinct internal overloads may share the
+        # same stub signature. Keep the first generated signature.
+        seen_signatures = set()
+        deduped = []
+        for f, type_overrides in result:
+            args = tuple(
+                (k, type_overrides[k] if type_overrides and k in type_overrides else type_str(v))
+                for k, v in f.input_types.items()
+            )
+            sig = (args, get_return_type_str(f))
+            if sig in seen_signatures:
+                continue
+            seen_signatures.add(sig)
+            deduped.append((f, type_overrides))
+
+        result = deduped
 
         return result
 
@@ -9974,6 +14654,80 @@ def init():
 
     if runtime is None:
         runtime = Runtime()
+        for module in list(user_modules.values()):
+            # Module hashes/options may have been computed before Runtime existed,
+            # when clang_sanitizer was unknown. Recompute them after init so
+            # sanitizer-dependent CPU flags participate in hashes and compile options.
+            module.mark_modified()
+
+    if warp.config.track_memory and not runtime.core.wp_alloc_tracker_is_enabled():
+        import atexit  # noqa: PLC0415
+
+        runtime.core.wp_alloc_tracker_enable(1)
+        runtime.core.wp_alloc_tracker_push_scope(b"global")
+        atexit.register(_stop_global_alloc_tracking)
+
+
+def _stop_global_alloc_tracking():
+    """Disable tracking on interpreter shutdown."""
+    try:
+        if runtime is not None and runtime.core.wp_alloc_tracker_is_enabled():
+            runtime.core.wp_alloc_tracker_pop_scope()
+            runtime.core.wp_alloc_tracker_enable(0)
+    except (TypeError, AttributeError, OSError):
+        pass
+
+
+def alloc_tracker_report_text(sort_order: int, max_items: int) -> str:
+    """Return an allocation tracker report from the native caller-owned buffer API.
+
+    The native API returns the required byte count excluding the null terminator.
+    """
+    cap = 64 * 1024
+
+    while True:
+        buf = ctypes.create_string_buffer(cap)
+        needed = runtime.core.wp_alloc_tracker_report(buf, cap, sort_order, max_items)
+        if needed < cap:
+            return buf.value.decode("utf-8")
+
+        cap = needed + 1
+
+
+def print_memory_report(file=None, sort="size", max_items=10):
+    """Print a report of all currently tracked memory allocations.
+
+    Requires :attr:`warp.config.track_memory` to be ``True`` (set before
+    :func:`warp.init`), or an active :class:`~warp.ScopedMemoryTracker`.
+    Concurrent calls produce serialized snapshots of the global tracker
+    state.
+
+    Args:
+        file: File object to write to (defaults to ``sys.stdout``).
+        sort: Sort order for live allocations: ``"size"`` (default, largest
+            first) or ``"chronological"`` (oldest first).
+        max_items: Maximum number of individual allocations shown per
+            category (default ``10``).
+
+    Raises:
+        ValueError: If ``sort`` is not ``"size"`` or ``"chronological"``.
+        RuntimeError: If allocation tracking is not active.
+    """
+    if sort not in ("size", "chronological"):
+        raise ValueError(f"Invalid sort order {sort!r}; expected 'size' or 'chronological'")
+
+    if runtime is None:
+        init()
+    if not runtime.core.wp_alloc_tracker_is_enabled():
+        raise RuntimeError(
+            "Allocation tracking is not active. "
+            "Set wp.config.track_memory = True before calling wp.init(), "
+            "or use wp.ScopedMemoryTracker as a context manager."
+        )
+    sort_order = 1 if sort == "chronological" else 0
+    text = alloc_tracker_report_text(sort_order, max_items)
+    if text:
+        print(text, file=file or sys.stdout, end="")
 
 
 def get_warp_version():
@@ -10096,23 +14850,25 @@ def print_diagnostics() -> dict:
     # If runtime not yet initialized, suppress the init greeting since
     # diagnostics output already subsumes all greeting info.
     if runtime is None:
-        old_quiet = warp.config.quiet
-        warp.config.quiet = True
+        from warp._src.utils import ScopedLogLevel  # noqa: PLC0415
+
+        suppress_verbose_log_level_mapping = warp.config._suppress_verbose_log_level_mapping
         try:
-            init()
+            warp.config._suppress_verbose_log_level_mapping = True
+            with ScopedLogLevel(warp.LOG_WARNING):
+                init()
         finally:
-            warp.config.quiet = old_quiet
+            warp.config._suppress_verbose_log_level_mapping = suppress_verbose_log_level_mapping
+        if warp.config.verbose and warp.config.log_level > warp.LOG_DEBUG:
+            warp.config.log_level = warp.LOG_DEBUG
 
     def _version_str(ver):
         """Format a (major, minor) version tuple as 'major.minor', or None."""
         return f"{ver[0]}.{ver[1]}" if ver is not None else None
 
     def _build_flag(name):
-        """Query a boolean build flag from the native library, defaulting to False."""
-        fn = f"wp_is_{name}_enabled"
-        if hasattr(runtime.core, fn):
-            return bool(getattr(runtime.core, fn)())
-        return False
+        """Query a boolean build flag from the native library."""
+        return bool(getattr(runtime.core, f"wp_is_{name}_enabled")())
 
     info = {}
 
@@ -10157,10 +14913,14 @@ def print_diagnostics() -> dict:
     info["nanovdb"] = runtime.get_nanovdb_version()
     info["host_compiler"] = runtime.get_host_compiler_version()
 
+    info["cpu_name"] = _get_host_cpu_name()
+    info["cpu_features"] = sorted(_get_cpu_feature_set())
+
     # Build flags
     info["debug"] = _build_flag("debug")
     info["verify_fp"] = _build_flag("verify_fp")
     info["fast_math"] = _build_flag("fast_math")
+    info["sanitizer"] = runtime.clang_sanitizer
 
     # Devices
     devices = []
@@ -10176,6 +14936,9 @@ def print_diagnostics() -> dict:
                 "sm_count": cuda_device.sm_count,
                 "memory_gb": round(cuda_device.total_memory / (1024**3), 1),
                 "mempool_enabled": cuda_device.is_mempool_enabled if cuda_device.is_mempool_supported else False,
+                "is_cpu_memory_access_from_gpu_supported": cuda_device.is_cpu_memory_access_from_gpu_supported,
+                "is_gpu_memory_access_from_cpu_supported": cuda_device.is_gpu_memory_access_from_cpu_supported,
+                "is_cpu_gpu_atomic_supported": cuda_device.is_cpu_gpu_atomic_supported,
                 "pci_bus_id": cuda_device.pci_bus_id,
             }
         )
@@ -10229,6 +14992,17 @@ def print_diagnostics() -> dict:
     _field("Debug:", info["debug"])
     _field("Verify FP:", info["verify_fp"])
     _field("Fast math:", info["fast_math"])
+    _field("Sanitizer:", info["sanitizer"] or "none")
+
+    _section("CPU")
+    _field("Model:", info["cpu_name"])
+    _field("ISA features:", len(info["cpu_features"]))
+    if info["cpu_features"]:
+        # Show first few features for quick reference
+        preview = ", ".join(info["cpu_features"][:8])
+        if len(info["cpu_features"]) > 8:
+            preview += ", ..."
+        _field("", preview, indent=4)
 
     _section("Devices")
     for dev in devices:
@@ -10240,6 +15014,9 @@ def print_diagnostics() -> dict:
             _field("SMs:", dev["sm_count"], indent=4)
             _field("PCI:", dev["pci_bus_id"], indent=4)
             _field("Mempool:", "enabled" if dev["mempool_enabled"] else "disabled", indent=4)
+            _field("GPU->CPU mem:", dev["is_cpu_memory_access_from_gpu_supported"], indent=4)
+            _field("CPU->GPU mem:", dev["is_gpu_memory_access_from_cpu_supported"], indent=4)
+            _field("CPU/GPU atomics:", dev["is_cpu_gpu_atomic_supported"], indent=4)
     lines.append("")
 
     print("\n".join(lines))

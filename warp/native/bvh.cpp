@@ -3,8 +3,11 @@
 
 #include "warp.h"
 
+#include "apic.h"
+#include "apic_internal.h"
 #include "bvh.h"
 #include "cuda_util.h"
+#include "error.h"
 
 #include <algorithm>
 #include <cassert>
@@ -12,10 +15,6 @@
 #include <functional>
 #include <map>
 #include <vector>
-
-#ifndef WP_DISABLE_CUBQL
-#include "cuBQL/builder/cpu.h"
-#endif
 
 using namespace wp;
 
@@ -74,6 +73,7 @@ void TopDownBVHBuilder::initialize_empty(BVH& bvh)
     bvh.primitive_indices = nullptr;
     bvh.num_leaf_nodes = 0;
     bvh.num_items = 0;
+    bvh.constructor_type = BVH_CONSTRUCTOR_SAH;
 }
 
 static inline void compute_group_ranges(
@@ -248,17 +248,18 @@ void TopDownBVHBuilder::build(
     bvh.max_depth = 0;
     bvh.max_nodes = 2 * n - 1;
 
-    bvh.node_lowers = new BVHPackedNodeHalf[bvh.max_nodes];
-    bvh.node_uppers = new BVHPackedNodeHalf[bvh.max_nodes];
-    bvh.node_parents = new int[bvh.max_nodes];
+    bvh.node_lowers
+        = static_cast<BVHPackedNodeHalf*>(wp_alloc_host(sizeof(BVHPackedNodeHalf) * bvh.max_nodes, "(native:bvh)"));
+    bvh.node_uppers
+        = static_cast<BVHPackedNodeHalf*>(wp_alloc_host(sizeof(BVHPackedNodeHalf) * bvh.max_nodes, "(native:bvh)"));
+    bvh.node_parents = static_cast<int*>(wp_alloc_host(sizeof(int) * bvh.max_nodes, "(native:bvh)"));
     bvh.node_counts = nullptr;
     bvh.num_items = n;
 
-    // root is always in first slot for top down builders
-    bvh.root = new int[1];
+    bvh.root = static_cast<int*>(wp_alloc_host(sizeof(int), "(native:bvh)"));
     bvh.root[0] = 0;
 
-    bvh.primitive_indices = new int[n];
+    bvh.primitive_indices = static_cast<int*>(wp_alloc_host(sizeof(int) * n, "(native:bvh)"));
     for (int i = 0; i < n; ++i)
         bvh.primitive_indices[i] = i;
 
@@ -575,10 +576,14 @@ void reorder_top_down_bvh(BVH& bvh_host)
 {
     // reorder bvh_host such that its nodes are in the front
     // this is essential for the device refit
-    BVHPackedNodeHalf* node_lowers_reordered = new BVHPackedNodeHalf[bvh_host.max_nodes];
-    BVHPackedNodeHalf* node_uppers_reordered = new BVHPackedNodeHalf[bvh_host.max_nodes];
+    BVHPackedNodeHalf* node_lowers_reordered = static_cast<BVHPackedNodeHalf*>(
+        wp_alloc_host(sizeof(BVHPackedNodeHalf) * bvh_host.max_nodes, "(native:bvh)")
+    );
+    BVHPackedNodeHalf* node_uppers_reordered = static_cast<BVHPackedNodeHalf*>(
+        wp_alloc_host(sizeof(BVHPackedNodeHalf) * bvh_host.max_nodes, "(native:bvh)")
+    );
 
-    int* node_parents_reordered = new int[bvh_host.max_nodes];
+    int* node_parents_reordered = static_cast<int*>(wp_alloc_host(sizeof(int) * bvh_host.max_nodes, "(native:bvh)"));
 
     std::vector<int> old_to_new(bvh_host.max_nodes, -1);
 
@@ -678,9 +683,9 @@ void reorder_top_down_bvh(BVH& bvh_host)
         }
     }
 
-    delete[] bvh_host.node_lowers;
-    delete[] bvh_host.node_uppers;
-    delete[] bvh_host.node_parents;
+    wp_free_host(bvh_host.node_lowers);
+    wp_free_host(bvh_host.node_uppers);
+    wp_free_host(bvh_host.node_parents);
 
     bvh_host.node_lowers = node_lowers_reordered;
     bvh_host.node_uppers = node_uppers_reordered;
@@ -718,8 +723,8 @@ void bvh_refit_recursive(BVH& bvh, int index)
         const vec3& right_upper = reinterpret_cast<const vec3&>(bvh.node_uppers[right_index]);
 
         // union of child bounds
-        vec3 new_lower = min(left_lower, right_lower);
-        vec3 new_upper = max(left_upper, right_upper);
+        vec3 new_lower = std_min(left_lower, right_lower);
+        vec3 new_upper = std_max(left_upper, right_upper);
 
         // write new BVH nodes
         reinterpret_cast<vec3&>(lower) = new_lower;
@@ -730,8 +735,28 @@ void bvh_refit_recursive(BVH& bvh, int index)
 void bvh_refit_host(BVH& bvh) { bvh_refit_recursive(bvh, *bvh.root); }
 void bvh_rebuild_host(BVH& bvh, int constructor_type)
 {
+    if (constructor_type == BVH_CONSTRUCTOR_CUBQL) {
+        if (bvh.item_groups) {
+            wp::set_error_string("Warp error: grouped BVHs are not supported with cuBQL construction");
+            return;
+        }
+        if (bvh.constructor_type != BVH_CONSTRUCTOR_CUBQL) {
+            wp::set_error_string("Warp error: cannot rebuild a non-cuBQL BVH with cuBQL construction in place");
+            return;
+        }
+        cubql_bvh_rebuild_host(bvh);
+        bvh.constructor_type = constructor_type;
+        return;
+    }
+
+    if (bvh.constructor_type == BVH_CONSTRUCTOR_CUBQL) {
+        wp::set_error_string("Warp error: cannot rebuild a cuBQL BVH with a different constructor in place");
+        return;
+    }
+
     TopDownBVHBuilder builder;
     builder.rebuild(bvh, constructor_type);
+    bvh.constructor_type = constructor_type;
 }
 
 }  // namespace wp
@@ -743,7 +768,6 @@ void bvh_rebuild_host(BVH& bvh, int constructor_type)
 namespace {
 // host-side copy of bvh descriptors, maps GPU bvh address (id) to a CPU desc
 std::map<uint64_t, BVH> g_bvh_descriptors;
-std::map<uint64_t, CuBQLBVH> g_cubql_bvh_descriptors;
 }  // anonymous namespace
 
 
@@ -763,64 +787,23 @@ void bvh_add_descriptor(uint64_t id, const BVH& bvh) { g_bvh_descriptors[id] = b
 
 void bvh_rem_descriptor(uint64_t id) { g_bvh_descriptors.erase(id); }
 
-bool cubql_bvh_get_descriptor(uint64_t id, CuBQLBVH& bvh)
-{
-    const auto& iter = g_cubql_bvh_descriptors.find(id);
-    if (iter == g_cubql_bvh_descriptors.end())
-        return false;
-    else
-        bvh = iter->second;
-    return true;
-}
-
-void cubql_bvh_add_descriptor(uint64_t id, const CuBQLBVH& bvh) { g_cubql_bvh_descriptors[id] = bvh; }
-
-void cubql_bvh_rem_descriptor(uint64_t id) { g_cubql_bvh_descriptors.erase(id); }
-
-#ifndef WP_DISABLE_CUBQL
-
-static inline cuBQL::box3f make_cubql_box(const vec3& lower, const vec3& upper)
-{
-    return cuBQL::box3f(cuBQL::vec3f(lower[0], lower[1], lower[2]), cuBQL::vec3f(upper[0], upper[1], upper[2]));
-}
-
-static void cubql_update_host_boxes(CuBQLBVH& bvh)
-{
-    cuBQL::box3f* boxes = reinterpret_cast<cuBQL::box3f*>(bvh.boxes);
-    for (int i = 0; i < bvh.num_items; ++i) {
-        boxes[i] = make_cubql_box(bvh.item_lowers[i], bvh.item_uppers[i]);
-    }
-}
-
-static cuBQL::bvh3f make_cubql_native_view(const CuBQLBVH& bvh)
-{
-    cuBQL::bvh3f native;
-    native.nodes = reinterpret_cast<cuBQL::bvh3f::node_t*>(bvh.nodes);
-    native.numNodes = uint32_t(bvh.num_nodes);
-    native.primIDs = reinterpret_cast<uint32_t*>(bvh.primitive_indices);
-    native.numPrims = uint32_t(bvh.num_prims);
-    return native;
-}
-
-static void cubql_assign_from_native(CuBQLBVH& bvh, const cuBQL::bvh3f& native)
-{
-    bvh.nodes = reinterpret_cast<CuBQLNode*>(native.nodes);
-    bvh.num_nodes = int(native.numNodes);
-    bvh.primitive_indices = native.primIDs;
-    bvh.num_prims = int(native.numPrims);
-    if (bvh.root) {
-        bvh.root[0] = native.numNodes > 0 ? 0 : -1;
-    }
-}
-
-#endif  // !WP_DISABLE_CUBQL
-
 
 // create in-place given existing descriptor
 void bvh_create_host(
     vec3* lowers, vec3* uppers, int num_items, int constructor_type, int* groups, int leaf_size, BVH& bvh
 )
 {
+    if (constructor_type == BVH_CONSTRUCTOR_CUBQL) {
+        if (groups) {
+            wp::set_error_string("Warp error: grouped BVHs are not supported with cuBQL construction");
+            memset(&bvh, 0, sizeof(BVH));
+            return;
+        }
+        cubql_bvh_create_host(lowers, uppers, num_items, leaf_size, bvh);
+        bvh.constructor_type = constructor_type;
+        return;
+    }
+
     memset(&bvh, 0, sizeof(BVH));
 
     bvh.item_lowers = lowers;
@@ -828,6 +811,7 @@ void bvh_create_host(
     bvh.item_groups = groups;
     bvh.num_items = num_items;
     bvh.leaf_size = leaf_size;
+    bvh.constructor_type = constructor_type;
 
     TopDownBVHBuilder builder;
     builder.build(bvh, lowers, uppers, num_items, constructor_type, groups);
@@ -836,11 +820,11 @@ void bvh_create_host(
 
 void bvh_destroy_host(BVH& bvh)
 {
-    delete[] bvh.node_lowers;
-    delete[] bvh.node_uppers;
-    delete[] bvh.node_parents;
-    delete[] bvh.primitive_indices;
-    delete[] bvh.root;
+    wp_free_host(bvh.node_lowers);
+    wp_free_host(bvh.node_uppers);
+    wp_free_host(bvh.node_parents);
+    wp_free_host(bvh.primitive_indices);
+    wp_free_host(bvh.root);
 
     bvh.node_lowers = nullptr;
     bvh.node_uppers = nullptr;
@@ -850,131 +834,62 @@ void bvh_destroy_host(BVH& bvh)
 
     bvh.max_nodes = 0;
     bvh.num_items = 0;
+    bvh.constructor_type = BVH_CONSTRUCTOR_SAH;
 }
-
-#ifndef WP_DISABLE_CUBQL
-
-void cubql_bvh_create_host(vec3* lowers, vec3* uppers, int num_items, int leaf_size, CuBQLBVH& bvh)
-{
-    memset(&bvh, 0, sizeof(CuBQLBVH));
-
-    bvh.item_lowers = lowers;
-    bvh.item_uppers = uppers;
-    bvh.num_items = num_items;
-    bvh.leaf_size = leaf_size;
-    bvh.context = nullptr;
-
-    bvh.root = new int[1];
-    bvh.root[0] = -1;
-
-    if (num_items <= 0) {
-        bvh.boxes = nullptr;
-        return;
-    }
-
-    bvh.boxes = reinterpret_cast<void*>(new cuBQL::box3f[num_items]);
-    cubql_update_host_boxes(bvh);
-
-    cuBQL::bvh3f native;
-    cuBQL::BuildConfig build_config;
-    build_config.enableSAH();
-    build_config.makeLeafThreshold = leaf_size;
-    cuBQL::cpuBuilder(native, reinterpret_cast<cuBQL::box3f*>(bvh.boxes), uint32_t(num_items), build_config);
-    cubql_assign_from_native(bvh, native);
-}
-
-void cubql_bvh_destroy_host(CuBQLBVH& bvh)
-{
-    if (bvh.nodes || bvh.primitive_indices) {
-        cuBQL::bvh3f native = make_cubql_native_view(bvh);
-        cuBQL::cpu::freeBVH(native);
-    }
-
-    delete[] reinterpret_cast<cuBQL::box3f*>(bvh.boxes);
-    delete[] bvh.root;
-
-    bvh.nodes = nullptr;
-    bvh.num_nodes = 0;
-    bvh.primitive_indices = nullptr;
-    bvh.num_prims = 0;
-    bvh.leaf_size = 0;
-    bvh.boxes = nullptr;
-    bvh.root = nullptr;
-}
-
-void cubql_bvh_refit_host(CuBQLBVH& bvh)
-{
-    if (!bvh.nodes || !bvh.boxes || bvh.num_items == 0)
-        return;
-
-    cubql_update_host_boxes(bvh);
-    cuBQL::bvh3f native = make_cubql_native_view(bvh);
-    cuBQL::cpu::spatialMedian_impl::refit(0, native, reinterpret_cast<cuBQL::box3f*>(bvh.boxes));
-}
-
-void cubql_bvh_rebuild_host(CuBQLBVH& bvh)
-{
-    if (bvh.nodes || bvh.primitive_indices) {
-        cuBQL::bvh3f old_native = make_cubql_native_view(bvh);
-        cuBQL::cpu::freeBVH(old_native);
-    }
-
-    if (bvh.num_items <= 0) {
-        bvh.nodes = nullptr;
-        bvh.primitive_indices = nullptr;
-        bvh.num_nodes = 0;
-        bvh.num_prims = 0;
-        if (bvh.root) {
-            bvh.root[0] = -1;
-        }
-        return;
-    }
-
-    if (!bvh.boxes) {
-        bvh.boxes = reinterpret_cast<void*>(new cuBQL::box3f[bvh.num_items]);
-    }
-    cubql_update_host_boxes(bvh);
-
-    cuBQL::bvh3f native;
-    cuBQL::BuildConfig build_config;
-    build_config.enableSAH();
-    build_config.makeLeafThreshold = bvh.leaf_size;
-    cuBQL::cpuBuilder(native, reinterpret_cast<cuBQL::box3f*>(bvh.boxes), uint32_t(bvh.num_items), build_config);
-    cubql_assign_from_native(bvh, native);
-}
-
-#else  // WP_DISABLE_CUBQL
-
-void cubql_bvh_create_host(vec3* lowers, vec3* uppers, int num_items, int leaf_size, CuBQLBVH& bvh)
-{
-    fprintf(stderr, "Warp error: cuBQL support disabled (WP_DISABLE_CUBQL)\n");
-    memset(&bvh, 0, sizeof(CuBQLBVH));
-}
-
-void cubql_bvh_destroy_host(CuBQLBVH&) { }
-void cubql_bvh_refit_host(CuBQLBVH&) { }
-void cubql_bvh_rebuild_host(CuBQLBVH&) { }
-
-#endif  // WP_DISABLE_CUBQL
 
 }  // namespace wp
 
 uint64_t wp_bvh_create_host(vec3* lowers, vec3* uppers, int num_items, int constructor_type, int* groups, int leaf_size)
 {
-    BVH* bvh = new BVH();
+    BVH* bvh = static_cast<BVH*>(wp_alloc_host(sizeof(BVH), "(native:bvh)"));
+    memset(bvh, 0, sizeof(BVH));
     wp::bvh_create_host(lowers, uppers, num_items, constructor_type, groups, leaf_size, *bvh);
+
+    if (!bvh->node_lowers && num_items > 0) {
+        wp_free_host(bvh);
+        return 0;
+    }
 
     return (uint64_t)bvh;
 }
 
+// Record a host BVH update into the active APIC byte stream (CPU graph
+// capture); returns true if it was recorded (and therefore should NOT execute
+// eagerly). During capture the update is deferred so replay re-runs it against
+// the replay-time lowers/uppers; executing it now would leave the tree frozen
+// at the capture-time bounds when the graph is later replayed (GH-1665).
+static bool apic_capture_bvh_refit_host(uint64_t id)
+{
+    APICState* state = wp_apic_get_recording_state();
+    if (!state)
+        return false;
+    apic_record_bvh_refit(state, id);
+    return true;
+}
+
+static bool apic_capture_bvh_rebuild_host(uint64_t id, int constructor_type)
+{
+    APICState* state = wp_apic_get_recording_state();
+    if (!state)
+        return false;
+    apic_record_bvh_rebuild(state, id, constructor_type);
+    return true;
+}
+
 void wp_bvh_refit_host(uint64_t id)
 {
+    if (apic_capture_bvh_refit_host(id))
+        return;
+
     BVH* bvh = (BVH*)(id);
     wp::bvh_refit_host(*bvh);
 }
 
 void wp_bvh_rebuild_host(uint64_t id, int constructor_type)
 {
+    if (apic_capture_bvh_rebuild_host(id, constructor_type))
+        return;
+
     BVH* bvh = (BVH*)(id);
     wp::bvh_rebuild_host(*bvh, constructor_type);
 }
@@ -983,38 +898,7 @@ void wp_bvh_destroy_host(uint64_t id)
 {
     BVH* bvh = (BVH*)(id);
     wp::bvh_destroy_host(*bvh);
-    delete bvh;
-}
-
-uint64_t wp_cubql_bvh_create_host(vec3* lowers, vec3* uppers, int num_items, int leaf_size)
-{
-    CuBQLBVH* bvh = new CuBQLBVH();
-    memset(bvh, 0, sizeof(CuBQLBVH));
-    wp::cubql_bvh_create_host(lowers, uppers, num_items, leaf_size, *bvh);
-    if (!bvh->nodes && num_items > 0) {
-        delete bvh;
-        return 0;
-    }
-    return (uint64_t)bvh;
-}
-
-void wp_cubql_bvh_refit_host(uint64_t id)
-{
-    CuBQLBVH* bvh = (CuBQLBVH*)(id);
-    wp::cubql_bvh_refit_host(*bvh);
-}
-
-void wp_cubql_bvh_rebuild_host(uint64_t id)
-{
-    CuBQLBVH* bvh = (CuBQLBVH*)(id);
-    wp::cubql_bvh_rebuild_host(*bvh);
-}
-
-void wp_cubql_bvh_destroy_host(uint64_t id)
-{
-    CuBQLBVH* bvh = (CuBQLBVH*)(id);
-    wp::cubql_bvh_destroy_host(*bvh);
-    delete bvh;
+    wp_free_host(bvh);
 }
 
 
@@ -1030,13 +914,5 @@ uint64_t wp_bvh_create_device(
 void wp_bvh_refit_device(uint64_t id) { }
 void wp_bvh_destroy_device(uint64_t id) { }
 void wp_bvh_rebuild_device(uint64_t id) { }
-
-uint64_t wp_cubql_bvh_create_device(void* context, wp::vec3* lowers, wp::vec3* uppers, int num_items, int leaf_size)
-{
-    return 0;
-}
-void wp_cubql_bvh_refit_device(uint64_t id) { }
-void wp_cubql_bvh_destroy_device(uint64_t id) { }
-void wp_cubql_bvh_rebuild_device(uint64_t id) { }
 
 #endif  // !WP_ENABLE_CUDA

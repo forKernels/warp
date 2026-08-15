@@ -53,7 +53,6 @@ struct alignas(16) float4 {
 
 #endif
 
-#define WP_USE_ASYNC_PIPELINE 0
 #define WP_USE_REGISTER_GEMM 0
 
 // Type trait to detect null function placeholder (int literal 0).
@@ -74,114 +73,117 @@ template <> struct wp_is_null_func<int> {
 
 /* Tile Expressions
 
-[ ] Tiles
+[x] Core
     [x] Register, Shared, Global
-    [ ] Layouts
-        [x] Simple
-        [ ] Cute
-    [x] Remove Alloc type from tile_shared_t
+    [x] Layouts (missing cuTe)
     [x] wp.launch_tiled() helper
 [ ] Creation
     [x] zeros
     [x] ones
+    [x] full
     [x] arange
     [x] tile()
     [x] untile()
+    [x] tile_from_thread()
+    [x] tile_randi() / tile_randf()
+    [ ] empty
     [ ] fromfunction()
-    [ ] explicit storage
 [ ] Load/Store
-    [ ] 1D load/store variants
-    [ ] max_coord option for non-aligned loads
-    [ ] Indexed load
+    [x] tile_load / tile_store (1D-4D)
+    [x] tile_load_indexed / tile_store_indexed
     [x] wp.tile_atomic_add()
+    [x] wp.tile_atomic_add_indexed()
+    [x] tile_scatter_add / tile_scatter_masked
+    [x] Vectorized loads
+    [x] Coalesced loads
+    [ ] tile_atomic_min / tile_atomic_max
+    [ ] tile_atomic_cas (compare-and-swap)
+    [ ] Multi-dimensional gather/scatter (index tiles per dimension)
+    [ ] Mask support for load/store ops
+    [ ] Async copy / software pipelining (cp.async, multi-stage buffering)
+    [ ] TMA (Tensor Memory Accelerator, Hopper+)
 [ ] Maps
     [x] Support user functions
     [x] Support built-in functions
-    [ ] Support for lambda functions
-    [ ] Infer tile_map() output from operator type (e.g.: dot for each element)
+    [x] Unary, binary, and variadic tile_map()
+    [x] Infer tile_map() output from operator type (e.g.: dot for each element)
+    [ ] tile_where(cond, a, b) for conditional element selection (ReLU)
 [ ] Reductions
-    [x] Sum
-        [x] Forward
-        [x] Reverse
-    [x] Min
-    [x] Max
-    [x] Custom
-[x] MatMul
-    [x] Forward
-    [x] Reverse
-[ ] Operators
-    [ ] +, -, *, /, @?
-    [ ] += for matmul, e.g.: c += a@b, or c = a@b
+    [x] Sum (forward + reverse)
+    [x] Sum along axis (tile_reduce_axis)
+    [x] Min / Max
+    [x] Argmin / Argmax
+    [x] Custom (tile_reduce)
+    [ ] Histogram (block-level binning)
+[x] Scans
+    [x] tile_scan_inclusive / tile_scan_exclusive
+    [x] tile_scan_max_inclusive / tile_scan_min_inclusive
+[x] Operators
+    [x] +, -, *, / (element-wise)
+    [x] +=, -= (in-place)
+    [x] &, |, ^ and &=, |=, ^= (bitwise)
+    [x] Scalar-tile and tile-scalar multiplication/division
 [ ] Reshape
-    [ ] Broadcasting
-    [ ] Transpose
-        [x] Shared
-        [ ] Register
-    [ ] Slice
-[ ] Runtime
-    [x] Compile-time block dimensions
-    [x] Switch between SIMT / Tile based execution if `block_dim` not provided to wp.launch()
+    [x] Broadcasting (tile_broadcast)
+    [x] Reshape (tile_reshape, tile_squeeze)
+    [x] View / subscript (tile_view)
+    [x] Type conversion (tile_astype)
+    [x] Transpose (via shared memory)
+    [ ] Slice assignment
+[x] Linear Algebra
+    [x] tile_matmul (+ in-place variants)
+    [x] tile_cholesky / tile_cholesky_solve (+ in-place variants)
+    [x] tile_lower_solve / tile_upper_solve (+ in-place variants)
+    [x] tile_diag_add
+    [x] tile_axpy
+    [x] tile_dot
+    [x] tile_fft / tile_ifft
+[x] Sort
+    [x] tile_sort (radix sort, key-value)
+[x] Spatial Queries
+    [x] tile_bvh_query_aabb / tile_bvh_query_ray
+    [x] tile_mesh_query_aabb
+[x] Stack
+    [x] tile_stack / push / pop / clear / count
 [ ] Examples
+    [x] GEMM (example_tile_matmul.py)
+    [x] MLP (example_tile_mlp.py)
+    [x] Convolution (example_tile_convolution.py)
+    [x] FFT (example_tile_fft.py)
+    [x] Filtering (example_tile_filtering.py)
+    [x] Cholesky (example_tile_cholesky.py, example_tile_block_cholesky.py)
+    [x] N-Body (example_tile_nbody.py)
+    [x] Stream Compaction (example_tile_stream_compaction.py)
+    [x] Monte Carlo Geometry Processing (example_tile_mcgp.py)
     [ ] Point registration
-    [ ] GEMM
-    [ ] MLP
     [ ] LayerNorm
     [ ] SoftMax
-    [ ] GEMM
     [ ] Batched MLP
-    [ ] Layer norm
-    [ ] FNO + Burgers equation
-    [ ] Stochastic financial modeling
-    [ ] Convolution: https://github.com/NVIDIA/MinkowskiEngine/blob/master/src/convolution_kernel.cu#L123
-    [ ] MeshCNN (Modulus, Oliver)
-    [ ] BioNemo (Ali)
-    [ ] Skinning (David/Or/Vismay)
-[ ] Error checking
-    [ ] Ensure functions passed to tile_map() are compatible with tile type
-    [ ] Ensure that args passed to tile ops are compatible
-    [ ] Ensure tile load/store operations don't go out of bounds of arrays in debug mode
+[x] Element Access
+    [x] tile_extract (1D-5D)
+    [x] tile_assign (at coordinate offsets, 1D-4D)
+[ ] Differentiation
+    [x] tile_load / tile_store / tile_atomic_add
+    [x] tile_matmul (forward + reverse)
+    [x] tile_sum (forward + reverse)
+    [x] tile_transpose
+    [x] tile_broadcast
+    [x] tile_map (unary + binary, custom adjoint via operator)
+    [x] tile_reshape / tile_squeeze / tile_astype
+    [x] tile_dot / tile_axpy
+    [x] tile_cholesky (in-place)
+    [x] tile_fft / tile_ifft (GPU only, no-op on CPU)
+    [ ] tile_min / tile_max (subgradient not implemented)
+    [ ] tile_reduce (general, for differentiable ops)
+    [ ] tile_scan_inclusive / tile_scan_exclusive
+    [ ] tile_scan_max_inclusive / tile_scan_min_inclusive
+    [ ] tile_cholesky_solve / tile_lower_solve / tile_upper_solve
+    [ ] tile_diag_add (trivial: gradient passes through)
+    [ ] tile_sort (requires tracking permutation indices)
+[x] Error checking
+    [x] Ensure tile load/store operations don't go out of bounds of arrays in debug mode
+    [x] Shared memory overflow detection (warn when total shared tile allocation exceeds SM limit)
 
-*/
-
-/*
-Notes on shared memory synchronization
-======================================
-
-Currently operations that write to shared memory tiles (e.g.: tile_load())
-must synchronize before they return through WP_TILE_SYNC(), this
-ensures subsequent read operations from the tile do not cause a race condition.
-
-For tile_shared_t adjoints, the gradient accumulation is done through shared
-memory atomics, i.e.: atomic_add(), since for broadcast tiles multiple threads
-may map to the same location. Synchronization is still required after these
-updates, since subsequent operations e.g.: adj_tile_load() will store the
-gradients to memory, and all updates must be visible at that point, e.g.:
-
-    a = wp.tile_load(...)
-    b = wp.tile_load(...)
-    c = wp.tile_matmul(a, b)
-    wp.tile_store(c)
-
-    // loads incoming adjoints from global -> shared
-    wp.adj_tile_store(c, adj_c)
-    // consumes adj_c, requires synchronization
-    wp.adj_tile_matmul(a, b, adj_a, adj_b, adj_c)
-    // consumes adj_b, requires synchronization
-    wp.adj_tile_load(..., adj_b)
-    // consumes adj_b, requires synchronization
-    wp.adj_tile_load(..., adj_a)
-
-Generally synchronization to adjoint tiles will happen through the
-tile_shared_t::add() and tile_shared_t::assign() function automatically,
-but in some cases e.g.: tile_matmul() it is done manually.
-
-The current synchronization strategy is conservative, and can lead to more
-synchronization than necessary. A more sophisticated strategy would be
-to track the 'dirty' state of shared tiles, and synchronize only when
-necessary. In addition, custom synchronization for e.g.: tile_load()
-operations could be added through a SyncProvider template parameter on
-the tile_shared_t type, for example to support barrier synchronization
-for asynchronous global to shared loads.
 */
 
 namespace wp {
@@ -351,6 +353,41 @@ template <int... V> using tile_shape_t = tile_tuple_t<V...>;
 // alias of tuple to represent stride
 template <int... V> using tile_stride_t = tile_tuple_t<V...>;
 
+#ifndef NDEBUG
+template <typename Shape, typename Coord>
+inline CUDA_CALLABLE bool tile_check_coord_bounds(const Coord& c, const char* storage)
+{
+    WP_PRAGMA_UNROLL
+    for (int d = 0; d < Shape::N; ++d) {
+        const int index = c[d];
+        const int dim = Shape::dim(d);
+
+        if (index < 0 || index >= dim) {
+            printf(
+                "Warp tile index out of bounds in %s tile: coordinate dimension %d has index %d, outside valid range "
+                "[0, %d) (tile rank=%d)\n",
+                storage, d, index, dim, Shape::N
+            );
+            assert(0 && "Warp tile index out of bounds");
+            return false;
+        }
+    }
+
+    return true;
+}
+
+template <int Size> inline CUDA_CALLABLE bool tile_check_linear_bounds(int linear, const char* storage)
+{
+    if (linear < 0 || linear >= Size) {
+        printf("Warp tile index out of bounds in %s tile: linear index %d is outside [0, %d)\n", storage, linear, Size);
+        assert(0 && "Warp tile index out of bounds");
+        return false;
+    }
+
+    return true;
+}
+#endif  // NDEBUG
+
 
 // helper to remove a dimension from a shape (used for axis reductions)
 template <int Axis, typename Shape> struct tile_shape_remove_dim {
@@ -400,6 +437,175 @@ template <int D0, int D1, int D2, int D3> struct tile_shape_remove_dim<2, tile_s
 template <int D0, int D1, int D2, int D3> struct tile_shape_remove_dim<3, tile_shape_t<D0, D1, D2, D3>> {
     using type = tile_shape_t<D0, D1, D2>;
 };
+
+
+// helper to convert a tile shape to float4 units (replaces last dimension D with D * ElemSize / sizeof(float4))
+// used by vectorized copy_from_global / copy_to_global
+template <typename Shape, int ElemSize> struct tile_shape_f4;
+
+template <int D0, int D1, int S> struct tile_shape_f4<tile_shape_t<D0, D1>, S> {
+    using type = tile_shape_t<D0, (D1 * S) / (int)sizeof(float4)>;
+};
+
+template <int D0, int D1, int D2, int S> struct tile_shape_f4<tile_shape_t<D0, D1, D2>, S> {
+    using type = tile_shape_t<D0, D1, (D2 * S) / (int)sizeof(float4)>;
+};
+
+template <int D0, int D1, int D2, int D3, int S> struct tile_shape_f4<tile_shape_t<D0, D1, D2, D3>, S> {
+    using type = tile_shape_t<D0, D1, D2, (D3 * S) / (int)sizeof(float4)>;
+};
+
+
+// Helper struct for checking vectorized load/store eligibility
+// Used by tile_shared_t::copy_from_global() and copy_to_global()
+template <typename T, typename Shape> struct tile_vectorized_check_t {
+    static constexpr int total_elements = Shape::size();
+    // Last dimension bytes must be a multiple of sizeof(float4) so that float4
+    // reads cover the dimension exactly with no partial elements at the boundary.
+    // E.g. vec3 (12B) with last_dim=4: 4*12=48, 48%16=0 → 3 float4s cover 4 vec3s exactly.
+    // But vec3 with last_dim=3: 3*12=36, 36%16≠0 → rejected (last float4 would overread).
+    static constexpr int last_dim_bytes = Shape::dim(Shape::N - 1) * (int)sizeof(T);
+    static constexpr bool size_aligned = last_dim_bytes % (int)sizeof(float4) == 0;
+    static constexpr int float4_count = (total_elements * sizeof(T)) / sizeof(float4);
+
+    // Runtime checks for vectorized path eligibility.
+    // Returns true only if ALL conditions are met for safe vectorized loads/stores.
+    // Uses a single accumulated predicate (no early returns) for simpler control
+    // flow and more predictable codegen.
+    template <typename Global> static CUDA_CALLABLE bool tile_can_vectorize(const Global& global, int64_t& base_bytes)
+    {
+        constexpr int lastdim = Shape::N - 1;
+
+        // 1. Last dimension contiguous in global array
+        bool ok = global.data.strides[lastdim] == sizeof(T);
+
+        // 2. Global address aligned
+        tile_coord_t<Shape::N> zero_coord {};
+        base_bytes = global.byte_offset_from_coord(zero_coord);
+        const char* global_bytes = reinterpret_cast<const char*>(global.data.data) + base_bytes;
+        const float4* global128 = reinterpret_cast<const float4*>(global_bytes);
+        ok = ok && (reinterpret_cast<uint64_t>(global128) % sizeof(float4) == 0);
+
+        // 3. All dimensions fit within bounds
+        WP_PRAGMA_UNROLL
+        for (int d = 0; d < Shape::N; ++d) {
+            ok = ok && (global.offset[d] + Shape::dim(d) <= global.data.shape[d]);
+        }
+
+        // 4. Remaining dimensions contiguous (dense row-major strides).
+        //    Last dimension already verified by check 1.
+        int expected = sizeof(T) * global.data.shape[lastdim];
+        WP_PRAGMA_UNROLL
+        for (int d = lastdim - 1; d >= 0; --d) {
+            ok = ok && (global.data.strides[d] == expected);
+            expected *= global.data.shape[d];
+        }
+
+        // 5. Outer dimension strides are float4-aligned so that
+        //    strides[d] / sizeof(float4) is exact (no integer truncation).
+        //    Without this, row offsets in float4 space are wrong when the
+        //    array's last dim is not a multiple of sizeof(float4)/sizeof(T).
+        WP_PRAGMA_UNROLL
+        for (int d = lastdim - 1; d >= 0; --d) {
+            ok = ok && (global.data.strides[d] % sizeof(float4) == 0);
+        }
+
+        return ok;
+    }
+
+    // Compile-time validation for aligned=True
+    static constexpr void validate_aligned_compile_time()
+    {
+        static_assert(size_aligned, "aligned=True requires (last_dim * sizeof(T)) % 16 == 0");
+        static_assert(float4_count > 0, "aligned=True requires at least one float4 worth of data");
+    }
+
+    // Runtime validation for aligned=True.
+    // Address alignment is always checked (negligible cost, prevents silent UB).
+    // Bounds and contiguity checks are debug-only.
+    template <typename Global>
+    static CUDA_CALLABLE void validate_aligned_runtime(const Global& global, int64_t base_bytes)
+    {
+        const char* global_bytes = reinterpret_cast<const char*>(global.data.data) + base_bytes;
+        const float4* global128 = reinterpret_cast<const float4*>(global_bytes);
+
+        // Always check address alignment — misaligned 128-bit loads are undefined behavior.
+        // Debug: assert fires with a diagnostic message.
+        // Release: assert is compiled out but __trap() is unconditional (not gated by NDEBUG).
+        // CPU: only assert (the vectorized call sites are GPU-only).
+        assert(
+            reinterpret_cast<uint64_t>(global128) % sizeof(float4) == 0
+            && "aligned=True but global address not 16-byte aligned"
+        );
+#if defined(__CUDA_ARCH__)
+        if (reinterpret_cast<uint64_t>(global128) % sizeof(float4) != 0)
+            __trap();
+#endif
+
+#ifndef NDEBUG
+        constexpr int lastdim = Shape::N - 1;
+
+        for (int d = 0; d < Shape::N; ++d) {
+            assert(
+                global.offset[d] + Shape::dim(d) <= global.data.shape[d]
+                && "aligned=True but tile extends past array bounds"
+            );
+        }
+
+        int expected = sizeof(T);
+        for (int d = lastdim; d >= 0; --d) {
+            assert(global.data.strides[d] == expected && "aligned=True but global array not contiguous");
+            expected *= global.data.shape[d];
+        }
+
+        for (int d = lastdim - 1; d >= 0; --d) {
+            assert(
+                global.data.strides[d] % sizeof(float4) == 0
+                && "aligned=True but outer dimension stride not float4-aligned"
+            );
+        }
+#endif  // NDEBUG
+    }
+};
+
+
+// Runtime check for coalesced byte-copy eligibility.
+// The coalesced path copies raw bytes (as float*) with thread-striped access,
+// which requires the tile's bytes to be contiguous in global memory.
+template <typename T, typename Shape, typename Global> inline CUDA_CALLABLE bool tile_can_coalesce(const Global& global)
+{
+    constexpr int lastdim = Shape::N - 1;
+    bool ok = true;
+
+    // 1. Array densely packed — strides match dense row-major layout.
+    //    Without this, there are padding bytes between rows that the
+    //    flat byte-copy would misinterpret as element data.
+    int expected = sizeof(T);
+    WP_PRAGMA_UNROLL
+    for (int d = lastdim; d >= 0; --d) {
+        ok = ok && (global.data.strides[d] == expected);
+        expected *= global.data.shape[d];
+    }
+
+    // 2. Tile fits within array bounds — no out-of-bounds reads/writes.
+    //    Partial tiles need the scalar path for zero-padding (loads)
+    //    or skipping (stores).
+    WP_PRAGMA_UNROLL
+    for (int d = 0; d < Shape::N; ++d) {
+        ok = ok && (global.offset[d] + Shape::dim(d) <= global.data.shape[d]);
+    }
+
+    // 3. Tile spans full inner dimensions — no stride gaps between rows.
+    //    E.g. a (3,4) tile from a (10,8) array has 4 elements per row but
+    //    8-element strides — bytes are NOT contiguous across row boundaries.
+    //    Only the outermost dimension may differ from the array shape.
+    WP_PRAGMA_UNROLL
+    for (int d = lastdim; d > 0; --d) {
+        ok = ok && (Shape::dim(d) == global.data.shape[d]);
+    }
+
+    return ok;
+}
 
 
 // helper to insert an axis value into a coordinate (inverse of removing dimension)
@@ -453,8 +659,8 @@ template <typename Shape> struct tile_coord_iter_t {
     static constexpr int lastdim = N - 1;
 
     tile_coord_t<N> coord;
-    int strides[N];  // byte strides from the global array
-    int byte_offset;  // running byte offset into the data buffer
+    int strides[N] = {};  // byte strides; bounded by array_t::strides[] int32 ABI
+    int64_t byte_offset = 0;  // cumulative bytes; can exceed 2 GiB for large arrays
 
     // initialize from a starting coordinate and the global array byte strides/offsets
     inline CUDA_CALLABLE void init(const tile_coord_t<N>& c, const int* byte_strides, const int* tile_offset)
@@ -465,40 +671,53 @@ template <typename Shape> struct tile_coord_iter_t {
         WP_PRAGMA_UNROLL
         for (int d = 0; d < N; ++d) {
             strides[d] = byte_strides[d];
-            byte_offset += strides[d] * (tile_offset[d] + c[d]);
+            byte_offset += int64_t(strides[d]) * (tile_offset[d] + c[d]);
         }
     }
 
     inline CUDA_CALLABLE void advance(int step)
     {
         coord[lastdim] += step;
-        byte_offset += step * strides[lastdim];
+        byte_offset += step * int64_t(strides[lastdim]);
 
         WP_PRAGMA_UNROLL
         for (int d = lastdim; d > 0; --d) {
             int dim_size = Shape::dim(d);
-            if (coord[d] >= dim_size) {
-                int carry = coord[d] / dim_size;
-                int new_cd = coord[d] - carry * dim_size;
-                // carry_delta = strides[d-1] - dim(d) * strides[d]
-                // this is 0 when strides[d-1] == tile_dim(d) * strides[d], i.e. the array
-                // is contiguous along dimensions d and d-1, so byte_offset needs no adjustment
-                byte_offset += carry * (strides[d - 1] - dim_size * strides[d]);
-                coord[d] = new_cd;
-                coord[d - 1] += carry;
-            }
+            int carry = coord[d] / dim_size;
+            int new_cd = coord[d] - carry * dim_size;
+            const int64_t gap = int64_t(strides[d - 1]) - int64_t(dim_size) * strides[d];
+            byte_offset += carry * gap;
+            coord[d] = new_cd;
+            coord[d - 1] += carry;
         }
     }
 };
 
+template <typename T> inline CUDA_CALLABLE T tile_atomic_add_value(T* ptr, T value)
+{
+    return wp::atomic_add(ptr, value);
+}
+template <typename T> inline CUDA_CALLABLE T tile_adj_atomic_add_value(T* ptr, T value)
+{
+    // adj_atomic_add accumulates for floats but is a no-op for integral/bool types,
+    // which lack a CUDA atomicAdd overload. The returned old value is unused.
+    T old = {};
+    wp::adj_atomic_add(ptr, value);
+    return old;
+}
+
 // represents a tile stored in global memory with dynamic strides
 // used to represent the source and offset for tile loads to register/shared
 // BoundsCheck: when true (default), validates array access bounds; when false, skips validation for performance
-template <typename T, typename Shape_, bool BoundsCheck = true> struct tile_global_t {
+// Aligned: when true, the caller guarantees: (1) base address at tile offset is 16-byte aligned,
+//   (2) array is contiguous (dense row-major strides), (3) outer-dimension strides are multiples of
+//   16 bytes, and (4) tile fits entirely within array bounds. Skips runtime checks in tile_can_vectorize().
+template <typename T, typename Shape_, bool BoundsCheck = true, bool Aligned = false> struct tile_global_t {
     using Type = T;
     using Shape = Shape_;
     using Coord = tile_coord_t<Shape::N>;
     static constexpr bool bounds_check = BoundsCheck;
+    static constexpr bool is_aligned = Aligned;
 
     array_t<T> data;
     Coord offset;
@@ -509,26 +728,26 @@ template <typename T, typename Shape_, bool BoundsCheck = true> struct tile_glob
     {
     }
 
-    inline CUDA_CALLABLE int index_from_coord(const Coord& coord) const
+    inline CUDA_CALLABLE int64_t byte_offset_from_coord(const Coord& coord) const
     {
-        // element index
-        int index = 0;
-
+        int64_t byte_index = 0;
         WP_PRAGMA_UNROLL
         for (int i = 0; i < Shape::N; ++i) {
-            // global = offset + coord
-            int c = offset[i] + coord[i];
-            index += data.strides[i] * c;
+            byte_index += int64_t(data.strides[i]) * (offset[i] + coord[i]);
         }
-
-        return index / sizeof(T);
+        return byte_index;
     }
 
-    inline CUDA_CALLABLE bool index(const Coord& coord, int& out) const
+    inline CUDA_CALLABLE int64_t index_from_coord(const Coord& coord) const
+    {
+        return byte_offset_from_coord(coord) / sizeof(T);
+    }
+
+    inline CUDA_CALLABLE bool index(const Coord& coord, int64_t& out) const
     {
         if constexpr (BoundsCheck) {
-            // element index
-            int index = 0;
+            // Byte total can exceed 2 GiB; accumulate in 64-bit.
+            int64_t byte_index = 0;
 
             WP_PRAGMA_UNROLL
             for (int i = 0; i < Shape::N; ++i) {
@@ -539,11 +758,11 @@ template <typename T, typename Shape_, bool BoundsCheck = true> struct tile_glob
                 if (c >= data.shape[i])
                     return false;
                 else
-                    index += data.strides[i] * c;
+                    byte_index += int64_t(data.strides[i]) * c;
             }
 
             // array strides are in bytes so we convert to elements
-            out = index / sizeof(T);
+            out = byte_index / sizeof(T);
             return true;
         } else {
             out = index_from_coord(coord);
@@ -553,7 +772,7 @@ template <typename T, typename Shape_, bool BoundsCheck = true> struct tile_glob
 
     inline CUDA_CALLABLE T load(const Coord& coord) const
     {
-        int i;
+        int64_t i;
         if (index(coord, i))
             return data.data[i];
         else
@@ -562,7 +781,7 @@ template <typename T, typename Shape_, bool BoundsCheck = true> struct tile_glob
 
     inline CUDA_CALLABLE T load_grad(const Coord& coord) const
     {
-        int i;
+        int64_t i;
         if (index(coord, i))
             return data.grad[i];
         else
@@ -571,25 +790,25 @@ template <typename T, typename Shape_, bool BoundsCheck = true> struct tile_glob
 
     inline CUDA_CALLABLE void store(const Coord& coord, const T& x) const
     {
-        int i;
+        int64_t i;
         if (index(coord, i))
             data.data[i] = x;
     }
 
     inline CUDA_CALLABLE T atomic_add(const Coord& coord, const T& value) const
     {
-        int i;
+        int64_t i;
         if (index(coord, i))
-            return wp::atomic_add(&data.data[i], value);
+            return tile_atomic_add_value(&data.data[i], value);
         else
             return T {};
     }
 
     inline CUDA_CALLABLE T atomic_add_grad(const Coord& coord, const T& grad) const
     {
-        int i;
+        int64_t i;
         if (index(coord, i))
-            return wp::atomic_add(&data.grad[i], grad);
+            return tile_adj_atomic_add_value(&data.grad[i], grad);
         else
             return T {};
     }
@@ -611,6 +830,11 @@ template <typename Shape_> struct tile_layout_register_t {
 
     static inline CUDA_CALLABLE int linear_from_coord(Coord c)
     {
+#ifndef NDEBUG
+        if (!tile_check_coord_bounds<Shape>(c, "register"))
+            return 0;
+#endif
+
         int linear = 0;
         int stride = 1;
 
@@ -656,6 +880,9 @@ template <typename Shape_> struct tile_layout_register_t {
     }
 };
 
+// Tag type used by tile_empty to skip initialization in operator=
+struct tile_empty_t { };
+
 // forward declaration (needed for converting constructor in tile_register_t)
 template <typename T, typename L, bool Owner> struct tile_shared_t;
 
@@ -666,14 +893,15 @@ template <typename T, typename L> struct tile_register_t {
 
     T data[Layout::NumRegs];
 
+    // Default-constructs to zero deliberately: required for adjoint tiles
+    // (accumulated from zero) and ensures any read before a full write is
+    // safe. Has no measurable runtime cost - codegen emits
+    // `tile_register_t<...> var{}; var = rhs;`, and NVCC under -O2 elides
+    // the zero-fill once the immediately-following overwrite makes it dead.
+    // tile_empty<>() short-circuits via operator=(tile_empty_t) on the
+    // assignment side; it does not depend on this default ctor being a no-op.
     inline CUDA_CALLABLE tile_register_t(T value = T {})
     {
-        // zero-initialize by default necessary for tile adjoints
-        // need to check if this results in worse codegen
-        // than doing adj_var = tile_zeros() explicitly
-        // in backwards pass and letting default constructor
-        // avoid initialization
-
         for (int i = 0; i < Layout::NumRegs; ++i)
             data[i] = value;
     }
@@ -691,12 +919,23 @@ template <typename T, typename L> struct tile_register_t {
         *this = t.copy_to_register();
     }
 
-    template <bool BoundsCheck>
-    inline CUDA_CALLABLE auto& operator=(const tile_global_t<T, typename Layout::Shape, BoundsCheck>& t)
+    template <bool BoundsCheck, bool Aligned>
+    inline CUDA_CALLABLE auto& operator=(const tile_global_t<T, typename Layout::Shape, BoundsCheck, Aligned>& t)
     {
         copy_from_global(t);
         return *this;
     }
+
+    // broadcast a scalar to all elements - mirrors tile_shared_t scalar assignment
+    inline CUDA_CALLABLE auto& operator=(const T& value)
+    {
+        for (int i = 0; i < Layout::NumRegs; ++i)
+            data[i] = value;
+        return *this;
+    }
+
+    // no-init assignment: leave data unchanged - the rvalue side of tile_empty
+    inline CUDA_CALLABLE auto& operator=(tile_empty_t) { return *this; }
 
     // define the += operator which is used during backward pass codegen
     // when returning a register tile from a user defined function
@@ -814,7 +1053,7 @@ template <typename T, typename L> struct tile_register_t {
     template <typename Global> inline CUDA_CALLABLE void grad_zero_global(const Global& global)
     {
         apply([&](int reg, auto c) {
-            int i;
+            int64_t i;
             if (global.index(c, i))
                 global.data.grad[i] = T();
         });
@@ -1025,7 +1264,10 @@ template <typename Shape_, typename Stride_ = typename compute_strides<Shape_>::
 
     static inline CUDA_CALLABLE auto coord_from_linear(int linear)
     {
-        assert(linear < Size);
+#ifndef NDEBUG
+        if (!tile_check_linear_bounds<Size>(linear, "shared"))
+            return Coord {};
+#endif
 
         Coord c;
 
@@ -1040,12 +1282,15 @@ template <typename Shape_, typename Stride_ = typename compute_strides<Shape_>::
 
     static inline CUDA_CALLABLE int index_from_coord(Coord c)
     {
+#ifndef NDEBUG
+        if (!tile_check_coord_bounds<Shape>(c, "shared"))
+            return 0;
+#endif
+
         int index = 0;
 
         WP_PRAGMA_UNROLL
         for (int d = 0; d < Shape::N; ++d) {
-            assert(c[d] < Shape::dim(d));
-
             index += c[d] * Stride::dim(d);
         }
 
@@ -1070,9 +1315,57 @@ template <typename Shape_, typename Stride_ = typename compute_strides<Shape_>::
 
     static constexpr bool Unique = is_unique();
 
+    // True when strides match dense row-major packing: stride[N-1]==1,
+    // stride[d]==shape[d+1]*stride[d+1].  Implies Unique (zero strides fail)
+    // and contiguous-last-dim.  False for tile_view of a larger parent whose
+    // outer strides exceed the view's shape.
+    static constexpr bool is_dense()
+    {
+        int expected = 1;
+        for (int d = Shape::N - 1; d >= 0; --d) {
+            if (Stride::dim(d) != expected)
+                return false;
+            expected *= Shape::dim(d);
+        }
+        return true;
+    }
+
+    static constexpr bool Dense = is_dense();
+
     static inline CUDA_CALLABLE bool valid(int linear) { return linear < Size; }
 };
 
+/*
+Notes on shared memory synchronization
+======================================
+
+Synchronous loads call WP_TILE_SYNC() before returning, ensuring
+subsequent reads do not race with the write.
+
+For tile_shared_t adjoints, the gradient accumulation is done through shared
+memory atomics, i.e.: atomic_add(), since for broadcast tiles multiple threads
+may map to the same location. Synchronization is still required after these
+updates, since subsequent operations e.g.: adj_tile_load() will store the
+gradients to memory, and all updates must be visible at that point, e.g.:
+
+    a = wp.tile_load(...)
+    b = wp.tile_load(...)
+    c = wp.tile_matmul(a, b)
+    wp.tile_store(c)
+
+    // loads incoming adjoints from global -> shared
+    wp.adj_tile_store(c, adj_c)
+    // consumes adj_c, requires synchronization
+    wp.adj_tile_matmul(a, b, adj_a, adj_b, adj_c)
+    // consumes adj_b, requires synchronization
+    wp.adj_tile_load(..., adj_b)
+    // consumes adj_b, requires synchronization
+    wp.adj_tile_load(..., adj_a)
+
+Generally synchronization to adjoint tiles will happen through the
+tile_shared_t::add() and tile_shared_t::assign() function automatically,
+but in some cases e.g.: tile_matmul() it is done manually.
+*/
 
 template <typename T, typename L, bool Owner_ = true> struct tile_shared_t {
     using Type = T;
@@ -1106,7 +1399,6 @@ template <typename T, typename L, bool Owner_ = true> struct tile_shared_t {
         inline CUDA_CALLABLE T& operator()(int linear)
         {
             assert(ptr);
-            assert(Layout::valid(linear));
 
             auto c = Layout::coord_from_linear(linear);
             return (*this)(c);
@@ -1115,7 +1407,6 @@ template <typename T, typename L, bool Owner_ = true> struct tile_shared_t {
         inline CUDA_CALLABLE const T& operator()(int linear) const
         {
             assert(ptr);
-            assert(Layout::valid(linear));
 
             auto c = Layout::coord_from_linear(linear);
             return (*this)(c);
@@ -1240,10 +1531,10 @@ template <typename T, typename L, bool Owner_ = true> struct tile_shared_t {
 
     // assign from a global tile (load)
 
-    template <bool BoundsCheck>
-    inline CUDA_CALLABLE auto& operator=(const tile_global_t<T, typename Layout::Shape, BoundsCheck>& t)
+    template <bool BoundsCheck, bool Aligned>
+    inline CUDA_CALLABLE auto& operator=(const tile_global_t<T, typename Layout::Shape, BoundsCheck, Aligned>& t)
     {
-        copy_from_global(t);
+        copy_from_global<tile_global_t<T, typename Layout::Shape, BoundsCheck, Aligned>>(t);
         return *this;
     }
 
@@ -1263,6 +1554,9 @@ template <typename T, typename L, bool Owner_ = true> struct tile_shared_t {
         WP_TILE_SYNC();
         return *this;
     }
+
+    // no-init assignment: leave data unchanged - the rvalue side of tile_empty
+    inline CUDA_CALLABLE auto& operator=(tile_empty_t) { return *this; }
 
     // define the += operator which is used during backward pass codegen
     // when returning a register tile from a user defined function
@@ -1295,7 +1589,7 @@ template <typename T, typename L, bool Owner_ = true> struct tile_shared_t {
     {
         // since multiple threads may extract the same element
         // we need to accumulate using atomic operations
-        wp::atomic_add(&grad(c), adj_ret);
+        tile_adj_atomic_add_value(&grad(c), adj_ret);
 
         WP_TILE_SYNC();
     }
@@ -1305,7 +1599,7 @@ template <typename T, typename L, bool Owner_ = true> struct tile_shared_t {
     {
         // since multiple threads may add to the same element
         // we need to accumulate using atomic operations
-        wp::atomic_add(&data(c), x);
+        tile_atomic_add_value(&data(c), x);
 
         WP_TILE_SYNC();
     }
@@ -1318,7 +1612,7 @@ template <typename T, typename L, bool Owner_ = true> struct tile_shared_t {
     {
         // since multiple threads may add to the same element
         // we need to accumulate using atomic operations
-        wp::atomic_add(&data(c), -x);
+        tile_atomic_add_value(&data(c), -x);
 
         WP_TILE_SYNC();
     }
@@ -1337,7 +1631,10 @@ template <typename T, typename L, bool Owner_ = true> struct tile_shared_t {
     }
 
     // backward of inplace scalar AND
-    inline CUDA_CALLABLE void adj_bit_and_inplace(const typename Layout::Coord& c, Type& adj_x) { }
+    inline CUDA_CALLABLE void adj_bit_and_inplace(const typename Layout::Coord& c, Type& adj_x)
+    {
+        // nop: integer atomic suppressor (bitwise ops on integer tiles have no gradient)
+    }
 
 
     // perform OR between a scalar value and a single tile element
@@ -1351,7 +1648,10 @@ template <typename T, typename L, bool Owner_ = true> struct tile_shared_t {
     }
 
     // backward of inplace scalar OR
-    inline CUDA_CALLABLE void adj_bit_or_inplace(const typename Layout::Coord& c, Type& adj_x) { }
+    inline CUDA_CALLABLE void adj_bit_or_inplace(const typename Layout::Coord& c, Type& adj_x)
+    {
+        // nop: integer atomic suppressor (bitwise ops on integer tiles have no gradient)
+    }
 
     // perform XOR between a scalar value and a single tile element
     inline CUDA_CALLABLE void bit_xor_inplace(const typename Layout::Coord& c, const Type& x)
@@ -1364,7 +1664,10 @@ template <typename T, typename L, bool Owner_ = true> struct tile_shared_t {
     }
 
     // backward of inplace scalar XOR
-    inline CUDA_CALLABLE void adj_bit_xor_inplace(const typename Layout::Coord& c, Type& adj_x) { }
+    inline CUDA_CALLABLE void adj_bit_xor_inplace(const typename Layout::Coord& c, Type& adj_x)
+    {
+        // nop: integer atomic suppressor (bitwise ops on integer tiles have no gradient)
+    }
 
     // copy register tile to shared
     template <typename Tile> inline CUDA_CALLABLE void assign(const Tile& tile)
@@ -1438,7 +1741,7 @@ template <typename T, typename L, bool Owner_ = true> struct tile_shared_t {
                 // use shared memory atomics to accumulate gradients
                 // since for broadcast tiles (e.g.: a bias vector) multiple incoming threads
                 // may map to a single location in shared memory
-                wp::atomic_add(&grad(linear), tile.data[i]);
+                tile_adj_atomic_add_value(&grad(linear), tile.data[i]);
         }
 
         WP_TILE_SYNC();
@@ -1472,7 +1775,7 @@ template <typename T, typename L, bool Owner_ = true> struct tile_shared_t {
                 // use shared memory atomics to accumulate gradients
                 // since for broadcast tiles (e.g.: a bias vector) multiple incoming threads
                 // may map to a single location in shared memory
-                wp::atomic_add(&grad(c), g);
+                tile_adj_atomic_add_value(&grad(c), g);
             }
         }
 
@@ -1485,7 +1788,7 @@ template <typename T, typename L, bool Owner_ = true> struct tile_shared_t {
         WP_PRAGMA_UNROLL
         for (int i = WP_TILE_THREAD_IDX; i < Layout::Size; i += WP_TILE_BLOCK_DIM) {
             auto c = Layout::coord_from_linear(i);
-            int idx;
+            int64_t idx;
             if (global.index(c, idx))
                 global.data.grad[idx] = T();
         }
@@ -1502,11 +1805,7 @@ template <typename T, typename L, bool Owner_ = true> struct tile_shared_t {
         WP_PRAGMA_UNROLL
         for (int i = 0; i < Tile::Layout::NumRegs; ++i) {
             const int linear = Tile::Layout::linear_from_register(i);
-
-            if (!Tile::Layout::valid(linear))
-                break;
-
-            out(i) = grad(linear);
+            out(i) = Tile::Layout::valid(linear) ? grad(linear) : T {};
         }
 
         return out;
@@ -1533,42 +1832,86 @@ template <typename T, typename L, bool Owner_ = true> struct tile_shared_t {
         return out;
     }
 
+    // Store a tile from shared memory to global memory.
+    // Same three-tier path cascade as copy_from_global (see that function for details).
     template <typename Global> inline CUDA_CALLABLE void copy_to_global(const Global& dest)
     {
 
 #if defined(__CUDA_ARCH__)
-        // vectorized loads for specific input/output shapes
-        if constexpr (Layout::Shape::N == 2) {
-            constexpr int lastdim = Layout::Shape::N - 1;
-            constexpr bool contiguous_src = Layout::Stride::dim(lastdim) == 1;
-            const bool contiguous_dest = dest.data.strides[lastdim] == sizeof(T);
-            const int elements = min(Layout::Shape::dim(1), (dest.data.shape[lastdim] - dest.offset[lastdim]));
-            const bool aligned_size = (elements * sizeof(T)) % sizeof(float4) == 0;
-            const bool aligned_stride = (dest.data.strides[0] / sizeof(T)) % Layout::Stride::dim(0) == 0;
+        if constexpr (Layout::Shape::N >= 2) {
+            using Check = tile_vectorized_check_t<T, typename Layout::Shape>;
 
-            float4* dest128 = (float4*)&dest.data.data[dest.index_from_coord(tile_coord(0, 0))];
-            const bool aligned_dst = (uint64_t)(dest128) % sizeof(float4) == 0;
+            if constexpr (Global::is_aligned) {
+                Check::validate_aligned_compile_time();
+                static_assert(
+                    Layout::Dense,
+                    "aligned=True requires dense shared layout (not transposed, broadcast, or a non-contiguous view)"
+                );
+            }
 
-            constexpr int M = Layout::Shape::dim(0);
-            constexpr int N = (Layout::Shape::dim(1) * sizeof(T)) / sizeof(float4);
+            if constexpr (Check::size_aligned && Layout::Dense) {
+                int64_t base_bytes = 0;
+                bool do_vectorized = false;
 
-            if (contiguous_dest && contiguous_src && aligned_size && aligned_dst && aligned_stride && N) {
-                // alias of shared tile with 128bit type
-                using SrcLayout = tile_layout_strided_t<tile_shape_t<M, N>>;
-                tile_shared_t<float4, SrcLayout, false> src128((float4*)data.ptr);
-
-                assert(((uint64_t)(data.ptr)) % sizeof(float4) == 0);
-                assert(((uint64_t)(dest128)) % sizeof(float4) == 0);
-
-                const int stride_i = dest.data.strides[0] / sizeof(float4);
-                const int stride_j = 1;
-
-                WP_PRAGMA_UNROLL
-                for (int i = WP_TILE_THREAD_IDX; i < SrcLayout::Size; i += WP_TILE_BLOCK_DIM) {
-                    auto c = SrcLayout::coord_from_linear(i);
-
-                    dest128[stride_i * c[0] + stride_j * c[1]] = src128.data(i);
+                if constexpr (Global::is_aligned) {
+                    tile_coord_t<Layout::Shape::N> zero_coord {};
+                    base_bytes = dest.byte_offset_from_coord(zero_coord);
+                    Check::validate_aligned_runtime(dest, base_bytes);
+                    do_vectorized = true;
+                } else {
+                    do_vectorized = Check::tile_can_vectorize(dest, base_bytes);
                 }
+
+                if (do_vectorized) {
+                    char* dest_bytes = reinterpret_cast<char*>(dest.data.data) + base_bytes;
+                    float4* dest128 = reinterpret_cast<float4*>(dest_bytes);
+                    assert(((uint64_t)data.ptr) % sizeof(float4) == 0 && "shared tile pointer not 16-byte aligned");
+                    const float4* src128 = (const float4*)data.ptr;
+
+                    using F4Layout
+                        = tile_layout_strided_t<typename tile_shape_f4<typename Layout::Shape, (int)sizeof(T)>::type>;
+
+                    WP_PRAGMA_UNROLL
+                    for (int i = WP_TILE_THREAD_IDX; i < F4Layout::Size; i += WP_TILE_BLOCK_DIM) {
+                        auto c = F4Layout::coord_from_linear(i);
+                        int global_idx = c[Layout::Shape::N - 1];
+                        WP_PRAGMA_UNROLL
+                        for (int d = 0; d < Layout::Shape::N - 1; ++d) {
+                            global_idx += (dest.data.strides[d] / (int)sizeof(float4)) * c[d];
+                        }
+                        dest128[global_idx] = src128[i];
+                    }
+
+                    return;
+                }
+            }
+        }
+
+        // Coalesced byte-copy store: threads write contiguous floats for perfect
+        // memory coalescing. Only for large element types (>16 bytes) where the
+        // scalar path's per-element stores stride across multiple cache lines.
+        // Small types are already naturally coalesced in the scalar path, and the
+        // runtime eligibility checks add overhead that exceeds any benefit.
+        if constexpr (
+            sizeof(T) > sizeof(float4) && Layout::Dense && (Layout::Size * (int)sizeof(T)) % (int)sizeof(float) == 0
+        ) {
+            static_assert(
+                sizeof(T) % sizeof(float) == 0,
+                "Coalesced byte-copy requires sizeof(T) to be a multiple of sizeof(float)"
+            );
+            constexpr int total_bytes = Layout::Size * (int)sizeof(T);
+            constexpr int num_floats = total_bytes / (int)sizeof(float);
+
+            if (tile_can_coalesce<T, typename Layout::Shape>(dest)) {
+                int64_t base_bytes = 0;
+                for (int d = 0; d < Layout::Shape::N; ++d)
+                    base_bytes += int64_t(dest.offset[d]) * dest.data.strides[d];
+
+                float* dst = reinterpret_cast<float*>(reinterpret_cast<char*>(dest.data.data) + base_bytes);
+                const float* src = reinterpret_cast<const float*>(data.ptr);
+
+                for (int i = WP_TILE_THREAD_IDX; i < num_floats; i += WP_TILE_BLOCK_DIM)
+                    dst[i] = src[i];
 
                 return;
             }
@@ -1576,14 +1919,14 @@ template <typename T, typename L, bool Owner_ = true> struct tile_shared_t {
 
 #endif  // defined(__CUDA_ARCH__)
 
-        // scalar path
+        // Scalar path: element-by-element, handles non-contiguous arrays,
+        // transposed shared tiles, and partial tiles with OOB skipping.
         {
             using Shape = typename Layout::Shape;
 
             if constexpr (Shape::N == 1) {
-                // 1D tiles: flat indexing with byte stride
                 const int byte_stride = dest.data.strides[0];
-                const int base_bytes = dest.offset[0] * byte_stride;
+                const int64_t base_bytes = int64_t(dest.offset[0]) * byte_stride;
 
                 WP_PRAGMA_UNROLL
                 for (int i = WP_TILE_THREAD_IDX; i < Layout::Size; i += WP_TILE_BLOCK_DIM) {
@@ -1594,15 +1937,13 @@ template <typename T, typename L, bool Owner_ = true> struct tile_shared_t {
                     }
 
                     if (valid)
-                        *reinterpret_cast<T*>(reinterpret_cast<char*>(dest.data.data) + base_bytes + i * byte_stride)
-                            = data(i);
+                        *reinterpret_cast<T*>(
+                            reinterpret_cast<char*>(dest.data.data) + base_bytes + i * int64_t(byte_stride)
+                        ) = data(i);
                 }
             } else {
-                // N-D tiles: incremental coordinate iteration
                 using Iter = tile_coord_iter_t<Shape>;
                 Iter iter;
-                // only initialize for threads that will enter the loop
-                // (coord_from_linear asserts linear < Size)
                 if (WP_TILE_THREAD_IDX < Layout::Size)
                     iter.init(Layout::coord_from_linear(WP_TILE_THREAD_IDX), dest.data.strides, dest.offset.indices);
 
@@ -1625,79 +1966,113 @@ template <typename T, typename L, bool Owner_ = true> struct tile_shared_t {
         }
     }
 
-    inline CUDA_CALLABLE void cp_async_global_to_shared_128(float4* shared_dest, const float4* global_src)
-    {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-
-        unsigned long long saddr = 0ULL;
-        unsigned long long gaddr = 0ULL;
-
-        asm volatile("cvta.to.shared.u64 %0, %1;" : "=l"(saddr) : "l"(shared_dest));
-        asm volatile("cvta.to.global.u64 %0, %1;" : "=l"(gaddr) : "l"(global_src));
-
-        // Use cp.async on newer architectures
-        asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" : : "l"(saddr), "l"(gaddr));
-#else
-        // use regular load/store through register on older arches
-        *shared_dest = *global_src;
-#endif
-    }
-
-    inline CUDA_CALLABLE void cp_async_commit_and_wait_all_128()
-    {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-        asm volatile("cp.async.commit_group;\n"
-                     "cp.async.wait_group 0;\n" ::);
-#endif
-    }
-
+    // Load a tile from global memory into shared memory.
+    //
+    // Three code paths are attempted in order (CUDA only; CPU always uses scalar):
+    //
+    //   1. Vectorized float4 (2D+ only)
+    //      Reinterprets both global and shared memory as float4 arrays for 128-bit
+    //      wide loads. Requires float4-aligned last dimension, contiguous array,
+    //      aligned base address, tile in-bounds, and non-transposed shared layout.
+    //      Gated on N >= 2 because 1D tiles see no benefit (the scalar flat-stride
+    //      path is already optimal, and including vectorization templates in the 1D
+    //      compilation unit degrades NVRTC's optimization of the scalar path).
+    //
+    //   2. Coalesced byte-copy (large element types only, sizeof(T) > 16)
+    //      Copies raw bytes as float* with thread-striped access for perfect memory
+    //      coalescing. Avoids the scalar path's per-element strided access pattern
+    //      which causes cache line waste for large types like mat33/mat44/mat66.
+    //      Requires contiguous array, tile in-bounds, tile spans full inner dims,
+    //      and non-transposed shared layout.
+    //
+    //   3. Scalar fallback (universal)
+    //      Per-element loads with bounds-checked zero-padding for OOB elements.
+    //      Handles non-contiguous arrays, partial tiles, transposed layouts, and
+    //      CPU execution. Uses flat byte-offset indexing for 1D, incremental
+    //      coordinate iteration (tile_coord_iter_t) for N-D.
+    //
     template <typename Global> inline CUDA_CALLABLE void copy_from_global(const Global& src)
     {
         if (initialized)
             WP_TILE_SYNC();
 
 #if defined(__CUDA_ARCH__)
+        if constexpr (Layout::Shape::N >= 2) {
+            using Check = tile_vectorized_check_t<T, typename Layout::Shape>;
 
-        // vectorized loads for specific input/output shapes
-        if constexpr (Layout::Shape::N == 2) {
-            constexpr int lastdim = Layout::Shape::N - 1;
-            constexpr bool contiguous_dest = Layout::Stride::dim(lastdim) == 1;
-            const bool contiguous_src = src.data.strides[lastdim] == sizeof(T);
-            const int elements = min(Layout::Shape::dim(1), (src.data.shape[lastdim] - src.offset[lastdim]));
-            const bool aligned_size = (elements * sizeof(T)) % sizeof(float4) == 0;
-            const bool aligned_stride = (src.data.strides[0] / sizeof(T)) % Layout::Stride::dim(0) == 0;
+            if constexpr (Global::is_aligned) {
+                Check::validate_aligned_compile_time();
+                static_assert(
+                    Layout::Dense,
+                    "aligned=True requires dense shared layout (not transposed, broadcast, or a non-contiguous view)"
+                );
+            }
 
-            float4* src128 = (float4*)&src.data.data[src.index_from_coord(tile_coord(0, 0))];
-            const bool aligned_src = (uint64_t)(src128) % sizeof(float4) == 0;
+            if constexpr (Check::size_aligned && Layout::Dense) {
+                int64_t base_bytes = 0;
+                bool do_vectorized = false;
 
-            constexpr int M = Layout::Shape::dim(0);
-            constexpr int N = (Layout::Shape::dim(1) * sizeof(T)) / sizeof(float4);
-
-            if (contiguous_dest && contiguous_src && aligned_size && aligned_src && aligned_stride && N) {
-                // alias of shared tile with 128bit type
-                using DestLayout = tile_layout_strided_t<tile_shape_t<M, N>>;
-                tile_shared_t<float4, DestLayout, false> dest128((float4*)data.ptr);
-
-                assert(((uint64_t)(dest128.data.ptr)) % sizeof(float4) == 0);
-                assert(((uint64_t)(src128)) % sizeof(float4) == 0);
-
-                const int stride_i = src.data.strides[0] / sizeof(float4);
-                const int stride_j = 1;
-
-                WP_PRAGMA_UNROLL
-                for (int i = WP_TILE_THREAD_IDX; i < DestLayout::Size; i += WP_TILE_BLOCK_DIM) {
-                    auto c = DestLayout::coord_from_linear(i);
-
-#if WP_USE_ASYNC_PIPELINE
-                    cp_async_global_to_shared_128(&dest128.data(i), &src128[stride_i * c[0] + stride_j * c[1]]);
-#else
-                    dest128.data(i) = src128[stride_i * c[0] + stride_j * c[1]];
-#endif  // WP_USE_ASYNC_PIPELINE
+                if constexpr (Global::is_aligned) {
+                    tile_coord_t<Layout::Shape::N> zero_coord {};
+                    base_bytes = src.byte_offset_from_coord(zero_coord);
+                    Check::validate_aligned_runtime(src, base_bytes);
+                    do_vectorized = true;
+                } else {
+                    do_vectorized = Check::tile_can_vectorize(src, base_bytes);
                 }
 
-#if WP_USE_ASYNC_PIPELINE
-                cp_async_commit_and_wait_all_128();
-#endif  // WP_USE_ASYNC_PIPELINE
+                if (do_vectorized) {
+                    const char* src_bytes = reinterpret_cast<const char*>(src.data.data) + base_bytes;
+                    const float4* src128 = reinterpret_cast<const float4*>(src_bytes);
+                    assert(((uint64_t)data.ptr) % sizeof(float4) == 0 && "shared tile pointer not 16-byte aligned");
+                    float4* dest128 = (float4*)data.ptr;
+
+                    using F4Layout
+                        = tile_layout_strided_t<typename tile_shape_f4<typename Layout::Shape, (int)sizeof(T)>::type>;
+
+                    WP_PRAGMA_UNROLL
+                    for (int i = WP_TILE_THREAD_IDX; i < F4Layout::Size; i += WP_TILE_BLOCK_DIM) {
+                        auto c = F4Layout::coord_from_linear(i);
+                        int global_idx = c[Layout::Shape::N - 1];
+                        WP_PRAGMA_UNROLL
+                        for (int d = 0; d < Layout::Shape::N - 1; ++d) {
+                            global_idx += (src.data.strides[d] / (int)sizeof(float4)) * c[d];
+                        }
+                        dest128[i] = src128[global_idx];
+                    }
+
+                    initialized = true;
+                    WP_TILE_SYNC();
+                    return;
+                }
+            }
+        }
+
+        // Coalesced byte-copy load: threads load contiguous floats for perfect
+        // memory coalescing. Only for large element types (>16 bytes) where the
+        // scalar path's per-element loads stride across multiple cache lines.
+        // Small types are already naturally coalesced in the scalar path.
+        if constexpr (
+            sizeof(T) > sizeof(float4) && Layout::Dense && (Layout::Size * (int)sizeof(T)) % (int)sizeof(float) == 0
+        ) {
+            static_assert(
+                sizeof(T) % sizeof(float) == 0,
+                "Coalesced byte-copy requires sizeof(T) to be a multiple of sizeof(float)"
+            );
+            constexpr int total_bytes = Layout::Size * (int)sizeof(T);
+            constexpr int num_floats = total_bytes / (int)sizeof(float);
+
+            if (tile_can_coalesce<T, typename Layout::Shape>(src)) {
+                int64_t base_bytes = 0;
+                for (int d = 0; d < Layout::Shape::N; ++d)
+                    base_bytes += int64_t(src.offset[d]) * src.data.strides[d];
+
+                const float* gsrc
+                    = reinterpret_cast<const float*>(reinterpret_cast<const char*>(src.data.data) + base_bytes);
+                float* dst = reinterpret_cast<float*>(data.ptr);
+
+                for (int i = WP_TILE_THREAD_IDX; i < num_floats; i += WP_TILE_BLOCK_DIM)
+                    dst[i] = gsrc[i];
 
                 initialized = true;
                 WP_TILE_SYNC();
@@ -1707,14 +2082,14 @@ template <typename T, typename L, bool Owner_ = true> struct tile_shared_t {
 
 #endif  // defined(__CUDA_ARCH__)
 
-        // scalar path
+        // Scalar path: element-by-element, handles non-contiguous arrays and
+        // partial tiles with out-of-bounds zero-padding.
         {
             using Shape = typename Layout::Shape;
 
             if constexpr (Shape::N == 1) {
-                // 1D tiles: flat indexing with byte stride
                 const int byte_stride = src.data.strides[0];
-                const int base_bytes = src.offset[0] * byte_stride;
+                const int64_t base_bytes = int64_t(src.offset[0]) * byte_stride;
 
                 WP_PRAGMA_UNROLL
                 for (int i = WP_TILE_THREAD_IDX; i < Layout::Size; i += WP_TILE_BLOCK_DIM) {
@@ -1724,17 +2099,15 @@ template <typename T, typename L, bool Owner_ = true> struct tile_shared_t {
                             valid = false;
                     }
 
-                    data(i) = valid ? *reinterpret_cast<const T*>(
-                                          reinterpret_cast<const char*>(src.data.data) + base_bytes + i * byte_stride
-                                      )
-                                    : T {};
+                    data(i) = valid
+                        ? *reinterpret_cast<const T*>(
+                              reinterpret_cast<const char*>(src.data.data) + base_bytes + i * int64_t(byte_stride)
+                          )
+                        : T {};
                 }
             } else {
-                // N-D tiles: incremental coordinate iteration
                 using Iter = tile_coord_iter_t<Shape>;
                 Iter iter;
-                // only initialize for threads that will enter the loop
-                // (coord_from_linear asserts linear < Size)
                 if (WP_TILE_THREAD_IDX < Layout::Size)
                     iter.init(Layout::coord_from_linear(WP_TILE_THREAD_IDX), src.data.strides, src.offset.indices);
 
@@ -1915,19 +2288,9 @@ template <typename T, typename L, bool O> inline CUDA_CALLABLE int len(const til
     return L::Shape::dim(0);
 }
 
-template <typename T, typename L, bool O, typename AdjTile>
-inline CUDA_CALLABLE void adj_len(const tile_shared_t<T, L, O>& t, const AdjTile& a, int& adj_ret)
-{
-}
-
 template <typename T, typename L> inline CUDA_CALLABLE int len(const tile_register_t<T, L>& t)
 {
     return L::Shape::dim(0);
-}
-
-template <typename T, typename L, typename AdjTile>
-inline CUDA_CALLABLE void adj_len(const tile_register_t<T, L>& t, const AdjTile& a, int& adj_ret)
-{
 }
 
 // where specialization for register/shared tiles
@@ -1981,6 +2344,44 @@ inline CUDA_CALLABLE void adj_copy(
     adj_src += adj_dest;
     adj_dest.grad_zero();
 }
+
+// ---------------------------------------------------------------------------
+// Direct element access helpers — read/write tile elements without copying
+// to intermediate register tiles.  Dispatched at compile time by tile type.
+// ---------------------------------------------------------------------------
+
+// Read one element from a register tile (indexed by register slot).
+template <typename T, typename L>
+inline CUDA_CALLABLE T tile_read(const tile_register_t<T, L>& tile, int reg, int /*linear*/)
+{
+    return tile.data[reg];
+}
+
+// Read one element from a shared tile (indexed by linear position).
+template <typename T, typename L, bool Owner>
+inline CUDA_CALLABLE T tile_read(const tile_shared_t<T, L, Owner>& tile, int /*reg*/, int linear)
+{
+    return tile.data(linear);
+}
+
+// Add a value to one element of a register tile.
+template <typename T, typename L>
+inline CUDA_CALLABLE void tile_add(tile_register_t<T, L>& tile, int reg, int /*linear*/, T val)
+{
+    tile.data[reg] += val;
+}
+
+// Add a value to one element of a shared tile.
+template <typename T, typename L, bool Owner>
+inline CUDA_CALLABLE void tile_add(tile_shared_t<T, L, Owner>& tile, int /*reg*/, int linear, T val)
+{
+    if constexpr (L::Unique)
+        tile.data(linear) += val;
+    else
+        tile_atomic_add_value(&tile.data(linear), val);
+}
+
+// ---------------------------------------------------------------------------
 
 // helpers to allocate shared tiles
 template <typename T, typename Shape, typename Strides, bool RequiresGrad> inline CUDA_CALLABLE auto tile_alloc_empty()
@@ -2160,6 +2561,15 @@ template <typename T, unsigned... Shape> inline CUDA_CALLABLE auto tile_zeros()
     return T {};
 }
 
+// uninitialized tile
+template <typename T, unsigned... Shape> inline CUDA_CALLABLE auto tile_empty()
+{
+    // tile variable assignment operator will route to operator=(tile_empty_t),
+    // leaving the LHS uninitialized. Caller is responsible for overwriting
+    // every element before any read - matches np.empty semantics.
+    return tile_empty_t {};
+}
+
 // one-initialized tile
 template <typename T, unsigned... Shape> inline CUDA_CALLABLE auto tile_ones()
 {
@@ -2327,21 +2737,25 @@ template <typename T, typename AdjTile>
 inline CUDA_CALLABLE void
 adj_tile_arange(T start, T stop, T step, T& adj_start, T& adj_stop, T& adj_step, AdjTile& adj_ret)
 {
+    // MISSINGADJOINT: output[i] = start + i*step, so adj_start += sum(adj_ret) and adj_step +=
+    // sum(i * adj_ret[i]); stop is non-differentiable
 }
 
 // entry point for load operations, these just return a reference to a global memory array + coordinate
-template <typename T, bool BoundsCheck, unsigned... Shape, typename... Offset>
+// Aligned: when true, indicates caller guarantees 16-byte alignment and full tile bounds (skips runtime checks)
+template <typename T, bool BoundsCheck, bool Aligned, unsigned... Shape, typename... Offset>
 inline CUDA_CALLABLE auto tile_load(array_t<T>& src, Offset... offset)
 {
-    return tile_global_t<T, tile_shape_t<Shape...>, BoundsCheck>(src, tile_coord(offset...));
+    return tile_global_t<T, tile_shape_t<Shape...>, BoundsCheck, Aligned>(src, tile_coord(offset...));
 }
 
 // used for indexed loads and stores
 template <typename T, typename IndicesTile, typename Coord>
 inline CUDA_CALLABLE bool
-compute_index(array_t<T>& src, IndicesTile& indices, int axis, Coord offset, Coord c, int& out)
+compute_index(array_t<T>& src, IndicesTile& indices, int axis, Coord offset, Coord c, int64_t& out)
 {
-    int index = 0;
+    // Byte total can exceed 2 GiB; accumulate in 64-bit.
+    int64_t byte_index = 0;
 
     WP_PRAGMA_UNROLL
     for (int i = 0; i < Coord::size(); ++i) {
@@ -2349,25 +2763,26 @@ compute_index(array_t<T>& src, IndicesTile& indices, int axis, Coord offset, Coo
             // global = offset_coord + index_mapped_coord
             int index_along_axis = offset[i] + indices.data(c[i]);
 
-            // handle out of bounds case
-            if (index_along_axis >= src.shape[i])
+            // out of bounds on either side predicates to zero, so a -1 index
+            // acts as a padding sentinel (no physical zero row required)
+            if (index_along_axis < 0 || index_along_axis >= src.shape[i])
                 return false;
             else
-                index += src.strides[i] * index_along_axis;
+                byte_index += int64_t(src.strides[i]) * index_along_axis;
         } else {
             // global = offset_coord + coord
             int g = offset[i] + c[i];
 
-            // handle out of bounds case
-            if (g >= src.shape[i])
+            // handle out of bounds case (both sides)
+            if (g < 0 || g >= src.shape[i])
                 return false;
             else
-                index += src.strides[i] * g;
+                byte_index += int64_t(src.strides[i]) * g;
         }
     }
 
     // array strides are in bytes so we convert to elements
-    out = index / sizeof(T);
+    out = byte_index / sizeof(T);
     return true;
 }
 
@@ -2379,7 +2794,7 @@ inline CUDA_CALLABLE auto tile_load_indexed(array_t<T>& src, IndicesTile& indice
     auto offset_coord = tile_coord(offset...);
 
     out.apply([&](int reg, auto c) {
-        int i;
+        int64_t i;
         if (compute_index(src, indices, axis, offset_coord, c, i))
             out.data[reg] = src.data[i];
         else
@@ -2389,33 +2804,29 @@ inline CUDA_CALLABLE auto tile_load_indexed(array_t<T>& src, IndicesTile& indice
     return out;
 }
 
-// // entry point for tile store operations
-// template <typename... Indices, typename T, typename Tile>
-// inline CUDA_CALLABLE void tile_store(array_t<T>& dest, Tile& src, Indices... x)
-// {
-//     src.copy_to_global(tile_global_t<T, typename Tile::Layout::Shape>(dest, tile_coord(x)));
-// }
 
 // entry point for tile store operations
-template <typename T, bool BoundsCheck, typename Tile>
+template <typename T, bool BoundsCheck, bool Aligned, typename Tile>
 inline CUDA_CALLABLE void tile_store(array_t<T>& dest, int x, Tile& src)
 {
-    src.copy_to_global(tile_global_t<T, typename Tile::Layout::Shape, BoundsCheck>(dest, tile_coord(x)));
+    src.copy_to_global(tile_global_t<T, typename Tile::Layout::Shape, BoundsCheck, Aligned>(dest, tile_coord(x)));
 }
-template <typename T, bool BoundsCheck, typename Tile>
+template <typename T, bool BoundsCheck, bool Aligned, typename Tile>
 inline CUDA_CALLABLE void tile_store(array_t<T>& dest, int x, int y, Tile& src)
 {
-    src.copy_to_global(tile_global_t<T, typename Tile::Layout::Shape, BoundsCheck>(dest, tile_coord(x, y)));
+    src.copy_to_global(tile_global_t<T, typename Tile::Layout::Shape, BoundsCheck, Aligned>(dest, tile_coord(x, y)));
 }
-template <typename T, bool BoundsCheck, typename Tile>
+template <typename T, bool BoundsCheck, bool Aligned, typename Tile>
 inline CUDA_CALLABLE void tile_store(array_t<T>& dest, int x, int y, int z, Tile& src)
 {
-    src.copy_to_global(tile_global_t<T, typename Tile::Layout::Shape, BoundsCheck>(dest, tile_coord(x, y, z)));
+    src.copy_to_global(tile_global_t<T, typename Tile::Layout::Shape, BoundsCheck, Aligned>(dest, tile_coord(x, y, z)));
 }
-template <typename T, bool BoundsCheck, typename Tile>
+template <typename T, bool BoundsCheck, bool Aligned, typename Tile>
 inline CUDA_CALLABLE void tile_store(array_t<T>& dest, int x, int y, int z, int w, Tile& src)
 {
-    src.copy_to_global(tile_global_t<T, typename Tile::Layout::Shape, BoundsCheck>(dest, tile_coord(x, y, z, w)));
+    src.copy_to_global(
+        tile_global_t<T, typename Tile::Layout::Shape, BoundsCheck, Aligned>(dest, tile_coord(x, y, z, w))
+    );
 }
 
 template <typename T, int M, typename Tile, typename Coord>
@@ -2430,7 +2841,7 @@ inline CUDA_CALLABLE void tile_store_indexed(
     auto src_reg = src.copy_to_register();
 
     src_reg.apply([&](int reg, auto c) {
-        int i;
+        int64_t i;
         if (compute_index(dest, indices, axis, offset, c, i))
             dest.data[i] = src_reg.data[reg];
     });
@@ -2524,9 +2935,9 @@ inline CUDA_CALLABLE auto tile_atomic_add_indexed(
     auto ret_reg = tile_register_like<Tile>();
 
     src_reg.apply([&](int reg, auto c) {
-        int i;
+        int64_t i;
         if (compute_index(dest, indices, axis, offset, c, i))
-            ret_reg.data[reg] = wp::atomic_add(&dest.data[i], src_reg.data[reg]);
+            ret_reg.data[reg] = tile_atomic_add_value(&dest.data[i], src_reg.data[reg]);
         else
             ret_reg.data[reg] = T {};
     });
@@ -2598,6 +3009,9 @@ inline CUDA_CALLABLE void adj_tile_load(array_t<T>& src, Coord c, array_t<T>& ad
     if (adj_src.data)
         dest.data.grad = adj_src.data;
 
+    if (dest.data.grad == nullptr)
+        return;
+
     adj_ret.atomic_add_grad(dest);
 }
 
@@ -2654,12 +3068,15 @@ inline CUDA_CALLABLE void adj_tile_load_indexed(
     if (adj_src.data)
         src.grad = adj_src.data;
 
+    if (src.grad == nullptr)
+        return;
+
     auto adj_ret_reg = adj_ret.grad_to_register();
 
     adj_ret_reg.apply([&](int reg, auto c) {
-        int i;
+        int64_t i;
         if (compute_index(src, indices, axis, offset, c, i))
-            wp::atomic_add(&src.grad[i], adj_ret_reg.data[reg]);
+            tile_adj_atomic_add_value(&src.grad[i], adj_ret_reg.data[reg]);
     });
 }
 
@@ -2830,7 +3247,7 @@ inline CUDA_CALLABLE void adj_tile_store_indexed(
     auto adj_t_reg = tile_register_like<Tile>();
 
     adj_t_reg.apply([&](int reg, auto c) {
-        int i;
+        int64_t i;
         if (compute_index(dest, indices, axis, offset, c, i)) {
             adj_t_reg.data[reg] += dest.grad[i];
             dest.grad[i] = T();
@@ -3016,7 +3433,7 @@ inline CUDA_CALLABLE void adj_tile_atomic_add_indexed(
     auto adj_t_reg = tile_register_like<Tile>();
 
     adj_t_reg.apply([&](int reg, auto c) {
-        int i;
+        int64_t i;
         if (compute_index(dest, indices, axis, offset, c, i))
             adj_t_reg.data[reg] += dest.grad[i];
     });
@@ -3834,31 +4251,16 @@ template <typename TileA, typename TileB> inline CUDA_CALLABLE auto tile_bit_and
     return tile_binary_map(bit_and, a, b);
 }
 
-template <typename TileA, typename TileB, typename AdjTileA, typename AdjTileB, typename AdjTile>
-inline CUDA_CALLABLE void adj_tile_bit_and(TileA& a, TileB& b, AdjTileA& adj_a, AdjTileB& adj_b, AdjTile& adj_c)
-{
-}
-
 // tile | tile
 template <typename TileA, typename TileB> inline CUDA_CALLABLE auto tile_bit_or(TileA& a, TileB& b)
 {
     return tile_binary_map(bit_or, a, b);
 }
 
-template <typename TileA, typename TileB, typename AdjTileA, typename AdjTileB, typename AdjTile>
-inline CUDA_CALLABLE void adj_tile_bit_or(TileA& a, TileB& b, AdjTileA& adj_a, AdjTileB& adj_b, AdjTile& adj_c)
-{
-}
-
 // tile ^ tile
 template <typename TileA, typename TileB> inline CUDA_CALLABLE auto tile_bit_xor(TileA& a, TileB& b)
 {
     return tile_binary_map(bit_xor, a, b);
-}
-
-template <typename TileA, typename TileB, typename AdjTileA, typename AdjTileB, typename AdjTile>
-inline CUDA_CALLABLE void adj_tile_bit_xor(TileA& a, TileB& b, AdjTileA& adj_a, AdjTileB& adj_b, AdjTile& adj_c)
-{
 }
 
 
@@ -3917,6 +4319,40 @@ inline CUDA_CALLABLE void adj_tile_add_inplace(TileA& a, TileB& b, AdjTileA& adj
 
     adj_b.grad_add(adj_b_reg);
 }
+
+// Fused dest += alpha * src (AXPY) — avoids creating an intermediate tile.
+// Accesses each tile in its native storage (register or shared) without
+// copying to intermediate register tiles.
+template <typename TileDest, typename TileSrc>
+inline CUDA_CALLABLE void tile_axpy(
+    decltype(tensordot(typename TileDest::Type {}, typename TileDest::Type {})) alpha, TileSrc& src, TileDest& dest
+)
+{
+    using ShapeDest = typename TileDest::Layout::Shape;
+    using ShapeSrc = typename TileSrc::Layout::Shape;
+
+    static_assert(ShapeDest::N == ShapeSrc::N, "Tile shapes must match for tile_axpy");
+    static_assert(ShapeDest::size() == ShapeSrc::size(), "Tile sizes must match for tile_axpy");
+
+    // Use the register layout to drive the per-thread iteration.
+    using RegLayout = tile_layout_register_t<ShapeDest>;
+
+    WP_PRAGMA_UNROLL
+    for (int i = 0; i < RegLayout::NumRegs; ++i) {
+        const int linear = RegLayout::linear_from_register(i);
+
+        if (!RegLayout::valid(linear))
+            break;
+
+        // Read src in its native storage, FMA, write directly to dest.
+        auto src_val = tile_read(src, i, linear);
+        tile_add(dest, i, linear, src_val * alpha);
+    }
+
+    WP_TILE_SYNC();
+}
+
+// adj_tile_axpy is defined in tile_reduce.h (needs warp shuffle for adj_alpha reduction)
 
 template <typename TileA, typename TileB> inline CUDA_CALLABLE void tile_sub_inplace(TileA& a, TileB& b)
 {
@@ -4003,11 +4439,6 @@ template <typename TileA, typename TileB> inline CUDA_CALLABLE void tile_bit_and
     a.assign(a_reg);
 }
 
-template <typename TileA, typename TileB, typename AdjTileA, typename AdjTileB>
-inline CUDA_CALLABLE void adj_tile_bit_and_inplace(TileA& a, TileB& b, AdjTileA& adj_a, AdjTileB& adj_b)
-{
-}
-
 template <typename TileA, typename TileB> inline CUDA_CALLABLE void tile_bit_or_inplace(TileA& a, TileB& b)
 {
     using ShapeA = typename TileA::Layout::Shape;
@@ -4036,11 +4467,6 @@ template <typename TileA, typename TileB> inline CUDA_CALLABLE void tile_bit_or_
     a.assign(a_reg);
 }
 
-template <typename TileA, typename TileB, typename AdjTileA, typename AdjTileB>
-inline CUDA_CALLABLE void adj_tile_bit_or_inplace(TileA& a, TileB& b, AdjTileA& adj_a, AdjTileB& adj_b)
-{
-}
-
 template <typename TileA, typename TileB> inline CUDA_CALLABLE void tile_bit_xor_inplace(TileA& a, TileB& b)
 {
     using ShapeA = typename TileA::Layout::Shape;
@@ -4067,11 +4493,6 @@ template <typename TileA, typename TileB> inline CUDA_CALLABLE void tile_bit_xor
     }
 
     a.assign(a_reg);
-}
-
-template <typename TileA, typename TileB, typename AdjTileA, typename AdjTileB>
-inline CUDA_CALLABLE void adj_tile_bit_xor_inplace(TileA& a, TileB& b, AdjTileA& adj_a, AdjTileB& adj_b)
-{
 }
 
 
@@ -4234,6 +4655,409 @@ void adj_tile_extract(
             always_false<Tile>::value, "adj_tile_extract with 6 indices requires a tile of matrices (4D tile)"
         );
     }
+}
+
+// Per-thread scatter-add into a shared tile.
+// All threads must call this cooperatively; each thread whose
+// `has_value` is true atomically adds `value` at the given index.
+//
+// Multiple threads may target the same index — atomics ensure correctness.
+// A synchronization barrier follows so the updated values are visible to
+// all threads after the call returns.
+template <typename Tile>
+inline CUDA_CALLABLE void tile_scatter_add(Tile& t, int i, typename Tile::Type value, bool has_value)
+{
+    assert(!has_value || (i >= 0 && i < Tile::Layout::Shape::dim(0)));
+    if (has_value)
+        tile_atomic_add_value(&t.data(tile_coord(i)), value);
+    WP_TILE_SYNC();
+}
+
+template <bool Atomic, typename Tile>
+inline CUDA_CALLABLE void tile_scatter_add(Tile& t, int i, typename Tile::Type value, bool has_value)
+{
+    assert(!has_value || (i >= 0 && i < Tile::Layout::Shape::dim(0)));
+    if (has_value) {
+        if constexpr (Atomic)
+            tile_atomic_add_value(&t.data(tile_coord(i)), value);
+        else
+            t.data(tile_coord(i)) += value;
+    }
+    WP_TILE_SYNC();
+}
+
+template <typename Tile>
+inline CUDA_CALLABLE void tile_scatter_add(Tile& t, int i, int j, typename Tile::Type value, bool has_value)
+{
+    assert(!has_value || (i >= 0 && i < Tile::Layout::Shape::dim(0) && j >= 0 && j < Tile::Layout::Shape::dim(1)));
+    if (has_value)
+        tile_atomic_add_value(&t.data(tile_coord(i, j)), value);
+    WP_TILE_SYNC();
+}
+
+template <bool Atomic, typename Tile>
+inline CUDA_CALLABLE void tile_scatter_add(Tile& t, int i, int j, typename Tile::Type value, bool has_value)
+{
+    assert(!has_value || (i >= 0 && i < Tile::Layout::Shape::dim(0) && j >= 0 && j < Tile::Layout::Shape::dim(1)));
+    if (has_value) {
+        if constexpr (Atomic)
+            tile_atomic_add_value(&t.data(tile_coord(i, j)), value);
+        else
+            t.data(tile_coord(i, j)) += value;
+    }
+    WP_TILE_SYNC();
+}
+
+template <typename Tile>
+inline CUDA_CALLABLE void tile_scatter_add(Tile& t, int i, int j, int k, typename Tile::Type value, bool has_value)
+{
+    assert(
+        !has_value
+        || (i >= 0 && i < Tile::Layout::Shape::dim(0) && j >= 0 && j < Tile::Layout::Shape::dim(1) && k >= 0
+            && k < Tile::Layout::Shape::dim(2))
+    );
+    if (has_value)
+        tile_atomic_add_value(&t.data(tile_coord(i, j, k)), value);
+    WP_TILE_SYNC();
+}
+
+template <bool Atomic, typename Tile>
+inline CUDA_CALLABLE void tile_scatter_add(Tile& t, int i, int j, int k, typename Tile::Type value, bool has_value)
+{
+    assert(
+        !has_value
+        || (i >= 0 && i < Tile::Layout::Shape::dim(0) && j >= 0 && j < Tile::Layout::Shape::dim(1) && k >= 0
+            && k < Tile::Layout::Shape::dim(2))
+    );
+    if (has_value) {
+        if constexpr (Atomic)
+            tile_atomic_add_value(&t.data(tile_coord(i, j, k)), value);
+        else
+            t.data(tile_coord(i, j, k)) += value;
+    }
+    WP_TILE_SYNC();
+}
+
+template <typename Tile>
+inline CUDA_CALLABLE void
+tile_scatter_add(Tile& t, int i, int j, int k, int l, typename Tile::Type value, bool has_value)
+{
+    assert(
+        !has_value
+        || (i >= 0 && i < Tile::Layout::Shape::dim(0) && j >= 0 && j < Tile::Layout::Shape::dim(1) && k >= 0
+            && k < Tile::Layout::Shape::dim(2) && l >= 0 && l < Tile::Layout::Shape::dim(3))
+    );
+    if (has_value)
+        tile_atomic_add_value(&t.data(tile_coord(i, j, k, l)), value);
+    WP_TILE_SYNC();
+}
+
+template <bool Atomic, typename Tile>
+inline CUDA_CALLABLE void
+tile_scatter_add(Tile& t, int i, int j, int k, int l, typename Tile::Type value, bool has_value)
+{
+    assert(
+        !has_value
+        || (i >= 0 && i < Tile::Layout::Shape::dim(0) && j >= 0 && j < Tile::Layout::Shape::dim(1) && k >= 0
+            && k < Tile::Layout::Shape::dim(2) && l >= 0 && l < Tile::Layout::Shape::dim(3))
+    );
+    if (has_value) {
+        if constexpr (Atomic)
+            tile_atomic_add_value(&t.data(tile_coord(i, j, k, l)), value);
+        else
+            t.data(tile_coord(i, j, k, l)) += value;
+    }
+    WP_TILE_SYNC();
+}
+
+template <typename Tile, typename AdjTile>
+inline CUDA_CALLABLE void adj_tile_scatter_add(
+    Tile& t,
+    int i,
+    typename Tile::Type value,
+    bool has_value,
+    AdjTile& adj_t,
+    int& adj_i,
+    typename Tile::Type& adj_value,
+    bool& adj_has_value
+)
+{
+    assert(!has_value || (i >= 0 && i < Tile::Layout::Shape::dim(0)));
+    if (t.grad.ptr && has_value)
+        adj_value += t.grad(tile_coord(i));
+    WP_TILE_SYNC();
+}
+
+// Adjoint for non-atomic variant (delegates to atomic adjoint)
+template <bool Atomic, typename Tile, typename AdjTile>
+inline CUDA_CALLABLE void adj_tile_scatter_add(
+    Tile& t,
+    int i,
+    typename Tile::Type value,
+    bool has_value,
+    AdjTile& adj_t,
+    int& adj_i,
+    typename Tile::Type& adj_value,
+    bool& adj_has_value
+)
+{
+    adj_tile_scatter_add(t, i, value, has_value, adj_t, adj_i, adj_value, adj_has_value);
+}
+
+template <typename Tile, typename AdjTile>
+inline CUDA_CALLABLE void adj_tile_scatter_add(
+    Tile& t,
+    int i,
+    int j,
+    typename Tile::Type value,
+    bool has_value,
+    AdjTile& adj_t,
+    int& adj_i,
+    int& adj_j,
+    typename Tile::Type& adj_value,
+    bool& adj_has_value
+)
+{
+    assert(!has_value || (i >= 0 && i < Tile::Layout::Shape::dim(0) && j >= 0 && j < Tile::Layout::Shape::dim(1)));
+    if (t.grad.ptr && has_value)
+        adj_value += t.grad(tile_coord(i, j));
+    WP_TILE_SYNC();
+}
+
+template <typename Tile, typename AdjTile>
+inline CUDA_CALLABLE void adj_tile_scatter_add(
+    Tile& t,
+    int i,
+    int j,
+    int k,
+    typename Tile::Type value,
+    bool has_value,
+    AdjTile& adj_t,
+    int& adj_i,
+    int& adj_j,
+    int& adj_k,
+    typename Tile::Type& adj_value,
+    bool& adj_has_value
+)
+{
+    assert(
+        !has_value
+        || (i >= 0 && i < Tile::Layout::Shape::dim(0) && j >= 0 && j < Tile::Layout::Shape::dim(1) && k >= 0
+            && k < Tile::Layout::Shape::dim(2))
+    );
+    if (t.grad.ptr && has_value)
+        adj_value += t.grad(tile_coord(i, j, k));
+    WP_TILE_SYNC();
+}
+
+template <typename Tile, typename AdjTile>
+inline CUDA_CALLABLE void adj_tile_scatter_add(
+    Tile& t,
+    int i,
+    int j,
+    int k,
+    int l,
+    typename Tile::Type value,
+    bool has_value,
+    AdjTile& adj_t,
+    int& adj_i,
+    int& adj_j,
+    int& adj_k,
+    int& adj_l,
+    typename Tile::Type& adj_value,
+    bool& adj_has_value
+)
+{
+    assert(
+        !has_value
+        || (i >= 0 && i < Tile::Layout::Shape::dim(0) && j >= 0 && j < Tile::Layout::Shape::dim(1) && k >= 0
+            && k < Tile::Layout::Shape::dim(2) && l >= 0 && l < Tile::Layout::Shape::dim(3))
+    );
+    if (t.grad.ptr && has_value)
+        adj_value += t.grad(tile_coord(i, j, k, l));
+    WP_TILE_SYNC();
+}
+
+// Adjoints for non-atomic ND variants (delegate to atomic adjoints)
+template <bool Atomic, typename Tile, typename AdjTile>
+inline CUDA_CALLABLE void adj_tile_scatter_add(
+    Tile& t,
+    int i,
+    int j,
+    typename Tile::Type value,
+    bool has_value,
+    AdjTile& adj_t,
+    int& adj_i,
+    int& adj_j,
+    typename Tile::Type& adj_value,
+    bool& adj_has_value
+)
+{
+    adj_tile_scatter_add(t, i, j, value, has_value, adj_t, adj_i, adj_j, adj_value, adj_has_value);
+}
+
+template <bool Atomic, typename Tile, typename AdjTile>
+inline CUDA_CALLABLE void adj_tile_scatter_add(
+    Tile& t,
+    int i,
+    int j,
+    int k,
+    typename Tile::Type value,
+    bool has_value,
+    AdjTile& adj_t,
+    int& adj_i,
+    int& adj_j,
+    int& adj_k,
+    typename Tile::Type& adj_value,
+    bool& adj_has_value
+)
+{
+    adj_tile_scatter_add(t, i, j, k, value, has_value, adj_t, adj_i, adj_j, adj_k, adj_value, adj_has_value);
+}
+
+template <bool Atomic, typename Tile, typename AdjTile>
+inline CUDA_CALLABLE void adj_tile_scatter_add(
+    Tile& t,
+    int i,
+    int j,
+    int k,
+    int l,
+    typename Tile::Type value,
+    bool has_value,
+    AdjTile& adj_t,
+    int& adj_i,
+    int& adj_j,
+    int& adj_k,
+    int& adj_l,
+    typename Tile::Type& adj_value,
+    bool& adj_has_value
+)
+{
+    adj_tile_scatter_add(t, i, j, k, l, value, has_value, adj_t, adj_i, adj_j, adj_k, adj_l, adj_value, adj_has_value);
+}
+
+
+// Per-thread write into a shared tile.
+// All threads must call this cooperatively; each thread whose
+// `has_value` is true writes `value` at index `i`.
+//
+// Each index should be written by at most one thread per call. If multiple
+// threads write to the same index, the result is undefined (data race in the
+// forward pass, incorrect gradients in the backward pass).
+template <typename Tile>
+inline CUDA_CALLABLE void tile_scatter_masked(Tile& t, int i, typename Tile::Type value, bool has_value)
+{
+    if (has_value)
+        t.data(tile_coord(i)) = value;
+    WP_TILE_SYNC();
+}
+
+template <typename Tile>
+inline CUDA_CALLABLE void tile_scatter_masked(Tile& t, int i, int j, typename Tile::Type value, bool has_value)
+{
+    if (has_value)
+        t.data(tile_coord(i, j)) = value;
+    WP_TILE_SYNC();
+}
+template <typename Tile>
+inline CUDA_CALLABLE void tile_scatter_masked(Tile& t, int i, int j, int k, typename Tile::Type value, bool has_value)
+{
+    if (has_value)
+        t.data(tile_coord(i, j, k)) = value;
+    WP_TILE_SYNC();
+}
+template <typename Tile>
+inline CUDA_CALLABLE void
+tile_scatter_masked(Tile& t, int i, int j, int k, int l, typename Tile::Type value, bool has_value)
+{
+    if (has_value)
+        t.data(tile_coord(i, j, k, l)) = value;
+    WP_TILE_SYNC();
+}
+
+template <typename Tile, typename AdjTile>
+inline CUDA_CALLABLE void adj_tile_scatter_masked(
+    Tile& t,
+    int i,
+    typename Tile::Type value,
+    bool has_value,
+    AdjTile& adj_t,
+    int& adj_i,
+    typename Tile::Type& adj_value,
+    bool& adj_has_value
+)
+{
+    if (t.grad.ptr && has_value) {
+        adj_value += t.grad(tile_coord(i));
+        t.grad(tile_coord(i)) = typename Tile::Type {};
+    }
+    WP_TILE_SYNC();
+}
+template <typename Tile, typename AdjTile>
+inline CUDA_CALLABLE void adj_tile_scatter_masked(
+    Tile& t,
+    int i,
+    int j,
+    typename Tile::Type value,
+    bool has_value,
+    AdjTile& adj_t,
+    int& adj_i,
+    int& adj_j,
+    typename Tile::Type& adj_value,
+    bool& adj_has_value
+)
+{
+    if (t.grad.ptr && has_value) {
+        adj_value += t.grad(tile_coord(i, j));
+        t.grad(tile_coord(i, j)) = typename Tile::Type {};
+    }
+    WP_TILE_SYNC();
+}
+template <typename Tile, typename AdjTile>
+inline CUDA_CALLABLE void adj_tile_scatter_masked(
+    Tile& t,
+    int i,
+    int j,
+    int k,
+    typename Tile::Type value,
+    bool has_value,
+    AdjTile& adj_t,
+    int& adj_i,
+    int& adj_j,
+    int& adj_k,
+    typename Tile::Type& adj_value,
+    bool& adj_has_value
+)
+{
+    if (t.grad.ptr && has_value) {
+        adj_value += t.grad(tile_coord(i, j, k));
+        t.grad(tile_coord(i, j, k)) = typename Tile::Type {};
+    }
+    WP_TILE_SYNC();
+}
+template <typename Tile, typename AdjTile>
+inline CUDA_CALLABLE void adj_tile_scatter_masked(
+    Tile& t,
+    int i,
+    int j,
+    int k,
+    int l,
+    typename Tile::Type value,
+    bool has_value,
+    AdjTile& adj_t,
+    int& adj_i,
+    int& adj_j,
+    int& adj_k,
+    int& adj_l,
+    typename Tile::Type& adj_value,
+    bool& adj_has_value
+)
+{
+    if (t.grad.ptr && has_value) {
+        adj_value += t.grad(tile_coord(i, j, k, l));
+        t.grad(tile_coord(i, j, k, l)) = typename Tile::Type {};
+    }
+    WP_TILE_SYNC();
 }
 
 
@@ -4434,1210 +5258,15 @@ void adj_tile_sub_inplace(
     adj_t.adj_sub_inplace(tile_coord(i, j, k, l), adj_value);
 }
 
-template <typename Tile, typename AdjTile>
-void adj_tile_bit_and_inplace(
-    Tile& t, int i, typename Tile::Type value, AdjTile& adj_t, int adj_i, typename Tile::Type& adj_value
-)
-{
-}
-template <typename Tile, typename AdjTile>
-void adj_tile_bit_and_inplace(
-    Tile& t,
-    int i,
-    int j,
-    typename Tile::Type value,
-    AdjTile& adj_t,
-    int adj_i,
-    int adj_j,
-    typename Tile::Type& adj_value
-)
-{
-}
-template <typename Tile, typename AdjTile>
-void adj_tile_bit_and_inplace(
-    Tile& t,
-    int i,
-    int j,
-    int k,
-    typename Tile::Type value,
-    AdjTile& adj_t,
-    int adj_i,
-    int adj_j,
-    int adj_k,
-    typename Tile::Type& adj_value
-)
-{
-}
-template <typename Tile, typename AdjTile>
-void adj_tile_bit_and_inplace(
-    Tile& t,
-    int i,
-    int j,
-    int k,
-    int l,
-    typename Tile::Type value,
-    AdjTile& adj_t,
-    int adj_i,
-    int adj_j,
-    int adj_k,
-    int adj_l,
-    typename Tile::Type& adj_value
-)
-{
-}
 
-template <typename Tile, typename AdjTile>
-void adj_tile_bit_or_inplace(
-    Tile& t, int i, typename Tile::Type value, AdjTile& adj_t, int adj_i, typename Tile::Type& adj_value
-)
-{
-}
-template <typename Tile, typename AdjTile>
-void adj_tile_bit_or_inplace(
-    Tile& t,
-    int i,
-    int j,
-    typename Tile::Type value,
-    AdjTile& adj_t,
-    int adj_i,
-    int adj_j,
-    typename Tile::Type& adj_value
-)
-{
-}
-template <typename Tile, typename AdjTile>
-void adj_tile_bit_or_inplace(
-    Tile& t,
-    int i,
-    int j,
-    int k,
-    typename Tile::Type value,
-    AdjTile& adj_t,
-    int adj_i,
-    int adj_j,
-    int adj_k,
-    typename Tile::Type& adj_value
-)
-{
-}
-template <typename Tile, typename AdjTile>
-void adj_tile_bit_or_inplace(
-    Tile& t,
-    int i,
-    int j,
-    int k,
-    int l,
-    typename Tile::Type value,
-    AdjTile& adj_t,
-    int adj_i,
-    int adj_j,
-    int adj_k,
-    int adj_l,
-    typename Tile::Type& adj_value
-)
-{
-}
-
-template <typename Tile, typename AdjTile>
-void adj_tile_bit_xor_inplace(
-    Tile& t, int i, typename Tile::Type value, AdjTile& adj_t, int adj_i, typename Tile::Type& adj_value
-)
-{
-}
-template <typename Tile, typename AdjTile>
-void adj_tile_bit_xor_inplace(
-    Tile& t,
-    int i,
-    int j,
-    typename Tile::Type value,
-    AdjTile& adj_t,
-    int adj_i,
-    int adj_j,
-    typename Tile::Type& adj_value
-)
-{
-}
-template <typename Tile, typename AdjTile>
-void adj_tile_bit_xor_inplace(
-    Tile& t,
-    int i,
-    int j,
-    int k,
-    typename Tile::Type value,
-    AdjTile& adj_t,
-    int adj_i,
-    int adj_j,
-    int adj_k,
-    typename Tile::Type& adj_value
-)
-{
-}
-template <typename Tile, typename AdjTile>
-void adj_tile_bit_xor_inplace(
-    Tile& t,
-    int i,
-    int j,
-    int k,
-    int l,
-    typename Tile::Type value,
-    AdjTile& adj_t,
-    int adj_i,
-    int adj_j,
-    int adj_k,
-    int adj_l,
-    typename Tile::Type& adj_value
-)
-{
-}
-
-namespace partitioned_gemm {
-
-template <typename T> inline CUDA_CALLABLE const T& index(const T* __restrict__ p, int i, int j, int stride)
-{
-    return p[i * stride + j];
-}
-
-template <typename T> inline CUDA_CALLABLE T& index(T* __restrict__ p, int i, int j, int stride)
-{
-    return p[i * stride + j];
-}
-
-template <int PartitionM, int PartitionN, typename Tile> struct partition_t {
-    static constexpr int M = PartitionM;
-    static constexpr int N = PartitionN;
-    static constexpr int Stride = Tile::Layout::Shape::dim(1);
-
-    using T = typename Tile::Type;
-
-    inline partition_t(Tile& A)
-    {
-        data = A.data.ptr;
-
-        // todo: do ceil div for non-multiples of M,N
-        shape[0] = Tile::Layout::Shape::dim(0) / PartitionM;
-        shape[1] = Tile::Layout::Shape::dim(1) / PartitionN;
-    }
-
-    // underlying data
-    T* data;
-
-    // partition dimensions
-    int shape[2];
-};
-
-template <typename Partition> inline int partition_size(const Partition& part) { return part.shape[0] * part.shape[1]; }
-
-// returns the x, y coordinates of a tile given a linear index
-template <typename Partition> inline void partition_coord(const Partition& part, const int t, int& i, int& j)
-{
-    i = t / part.shape[1];
-    j = t % part.shape[1];
-}
-
-template <typename Partition> inline auto partition_load(const Partition& tile, int i, int j)
-{
-    mat_t<Partition::M, Partition::N, typename Partition::T> out;
-
-    const int tile_i = i * Partition::M;
-    const int tile_j = j * Partition::N;
-
-    WP_PRAGMA_UNROLL
-    for (int i = 0; i < Partition::M; ++i) {
-        WP_PRAGMA_UNROLL
-        for (int j = 0; j < Partition::N; ++j) {
-            out.data[i][j] = partitioned_gemm::index(tile.data, tile_i + i, tile_j + j, Partition::Stride);
-        }
-    }
-
-    return out;
-}
-
-template <typename Partition, typename Value>
-inline void partition_store(const Partition& tile, int i, int j, const Value& value)
-{
-    const int tile_i = Partition::M * i;
-    const int tile_j = Partition::N * j;
-
-    WP_PRAGMA_UNROLL
-    for (int i = 0; i < Partition::M; ++i) {
-        WP_PRAGMA_UNROLL
-        for (int j = 0; j < Partition::N; ++j) {
-            index(tile.data, tile_i + i, tile_j + j, Partition::Stride) = value.data[i][j];
-        }
-    }
-}
-
-
-template <typename TileA, typename TileB, typename TileC>
-inline CUDA_CALLABLE void matmul(TileA& A, TileB& B, TileC& out)
-{
-    const int TILE_M = 4;
-    const int TILE_N = 4;
-    const int TILE_K = 4;
-
-    auto A_tile = partition_t<TILE_M, TILE_K, TileA>(A);
-    auto B_tile = partition_t<TILE_K, TILE_N, TileB>(B);
-    auto C_tile = partition_t<TILE_M, TILE_N, TileC>(out);
-
-    // static_assert(is_same<typename TileA::Type, typename TileB::Type>::value);
-
-    const int length = partition_size(C_tile);
-
-    for (int t = WP_TILE_THREAD_IDX; t < length; t += WP_TILE_BLOCK_DIM) {
-        int i, j;
-        partition_coord(C_tile, t, i, j);
-
-        // accumulator
-        auto sum = partition_load(C_tile, i, j);
-
-        WP_PRAGMA_UNROLL
-        for (int k = 0; k < A_tile.shape[1]; k++) {
-            const auto a = partition_load(A_tile, i, k);
-            const auto b = partition_load(B_tile, k, j);
-
-            sum += mul(a, b);
-        }
-
-        partition_store(C_tile, i, j, sum);
-    }
-}
-
-// Register-blocked scalar GEMM with direct pointer arithmetic.
-//
-// Each thread computes a BM x BN sub-tile of C by iterating over K,
-// loading BM values from A and BN values from B per step, and
-// accumulating via an outer product into BM*BN registers.
-//
-// Optimizations:
-//   - Direct pointer access with __restrict__ and compile-time strides
-//     (bypasses tile_coord / index_from_coord abstraction in the hot loop)
-//   - Precomputed row/column offsets outside the K loop
-//   - Compile-time boundary elimination when M%BM==0 and N%BN==0
-//   - K loop fully unrolled for small K (<=32), improving scheduling and
-//     reducing branch overhead; left to compiler for large K to limit I-cache use
-//   - Adaptive sub-tile size: 8x4, 4x4, 4x2, 2x2, or 1x1 based on parallelism
-template <
-    bool Accumulate,
-    typename LayoutA,
-    typename LayoutB,
-    typename LayoutC,
-    typename StorageA,
-    typename StorageB,
-    typename StorageC,
-    typename T>
-inline CUDA_CALLABLE void scalar_matmul(const StorageA& A, const StorageB& B, StorageC& C, T& alpha, T& beta)
-{
-    constexpr int M = LayoutC::Shape::dim(0);
-    constexpr int N = LayoutC::Shape::dim(1);
-    constexpr int K = LayoutA::Shape::dim(1);
-
-    // Compile-time strides for direct pointer arithmetic
-    constexpr int sa0 = LayoutA::Stride::dim(0);
-    constexpr int sa1 = LayoutA::Stride::dim(1);
-    constexpr int sb0 = LayoutB::Stride::dim(0);
-    constexpr int sb1 = LayoutB::Stride::dim(1);
-    constexpr int sc0 = LayoutC::Stride::dim(0);
-    constexpr int sc1 = LayoutC::Stride::dim(1);
-
-    // Use actual storage element types for pointer declarations.
-    // A, B, C may have different element types in the backward pass
-    // (e.g. adj_C is T_C*, B is T_B*). T is used only for the accumulator.
-    using ElemA = typename remove_reference<decltype(A.ptr[0])>::type;
-    using ElemB = typename remove_reference<decltype(B.ptr[0])>::type;
-    using ElemC = typename remove_reference<decltype(C.ptr[0])>::type;
-
-    // Direct pointer access with __restrict__ to enable compiler optimizations
-    const ElemA* __restrict__ a_ptr = A.ptr;
-    const ElemB* __restrict__ b_ptr = B.ptr;
-    ElemC* __restrict__ c_ptr = C.ptr;
-
-    // Choose register sub-tile size to maximize effective throughput, balancing
-    // arithmetic intensity (FMAs per shared-memory load) against thread
-    // utilization.  Higher-intensity sub-tiles (>= 4x2, intensity >= 1.33) are
-    // worth a modest utilization drop because the reduced memory traffic more
-    // than compensates; we allow down to 75 % utilization for those.  For
-    // low-intensity sub-tiles (2x2 / 1x1) we require full utilization since
-    // their throughput relies on parallelism rather than reuse.
-    constexpr int min_blocks_full = WP_TILE_BLOCK_DIM;
-    constexpr int min_blocks_75 = (WP_TILE_BLOCK_DIM * 3 + 3) / 4;  // ceil(bd*3/4)
-    constexpr int blocks_8x4 = ((M + 7) / 8) * ((N + 3) / 4);
-    constexpr int blocks_4x4 = ((M + 3) / 4) * ((N + 3) / 4);
-    constexpr int blocks_4x2 = ((M + 3) / 4) * ((N + 1) / 2);
-    constexpr int blocks_2x2 = ((M + 1) / 2) * ((N + 1) / 2);
-    constexpr int BM = (blocks_8x4 >= min_blocks_75) ? 8
-        : (blocks_4x4 >= min_blocks_75)              ? 4
-        : (blocks_4x2 >= min_blocks_75)              ? 4
-        : (blocks_2x2 >= min_blocks_full)            ? 2
-                                                     : 1;
-    constexpr int BN = (BM == 8) ? 4 : (BM == 4 && blocks_4x4 >= min_blocks_75) ? 4 : (BM == 4) ? 2 : BM;
-
-    // Number of sub-tile blocks covering the output (ceiling division)
-    constexpr int blocks_m = (M + BM - 1) / BM;
-    constexpr int blocks_n = (N + BN - 1) / BN;
-    constexpr int num_blocks = blocks_m * blocks_n;
-
-    // Whether boundary checks can be eliminated at compile time
-    constexpr bool aligned_m = (M % BM == 0);
-    constexpr bool aligned_n = (N % BN == 0);
-
-    for (int t = WP_TILE_THREAD_IDX; t < num_blocks; t += WP_TILE_BLOCK_DIM) {
-        const int block_i = t / blocks_n;
-        const int block_j = t % blocks_n;
-
-        const int base_i = block_i * BM;
-        const int base_j = block_j * BN;
-
-        // Precompute base offsets for A rows and B columns (constant across K)
-        int a_offsets[BM];
-        WP_PRAGMA_UNROLL
-        for (int si = 0; si < BM; si++)
-            a_offsets[si] = (base_i + si) * sa0;
-
-        int b_offsets[BN];
-        WP_PRAGMA_UNROLL
-        for (int sj = 0; sj < BN; sj++)
-            b_offsets[sj] = (base_j + sj) * sb1;
-
-        // Accumulator in registers
-        T sum[BM][BN];
-        WP_PRAGMA_UNROLL
-        for (int si = 0; si < BM; si++)
-            WP_PRAGMA_UNROLL
-        for (int sj = 0; sj < BN; sj++)
-            sum[si][sj] = T(0);
-
-        // Reduction along K with register-blocked outer product.
-        // For small K (<= 32), fully unroll to eliminate branch overhead and
-        // enable better load/FMA scheduling.  For large K, leave unrolling to
-        // the compiler to limit I-cache pressure.
-        // The if-constexpr duplicates the body so the pragma applies correctly.
-        if constexpr (K <= 32) {
-            WP_PRAGMA_UNROLL
-            for (int k = 0; k < K; k++) {
-                const int ka = k * sa1;
-                const int kb = k * sb0;
-
-                T a_reg[BM];
-                WP_PRAGMA_UNROLL
-                for (int si = 0; si < BM; si++) {
-                    if constexpr (aligned_m)
-                        a_reg[si] = T(a_ptr[a_offsets[si] + ka]);
-                    else
-                        a_reg[si] = (base_i + si < M) ? T(a_ptr[a_offsets[si] + ka]) : T(0);
-                }
-
-                T b_reg[BN];
-                WP_PRAGMA_UNROLL
-                for (int sj = 0; sj < BN; sj++) {
-                    if constexpr (aligned_n)
-                        b_reg[sj] = T(b_ptr[kb + b_offsets[sj]]);
-                    else
-                        b_reg[sj] = (base_j + sj < N) ? T(b_ptr[kb + b_offsets[sj]]) : T(0);
-                }
-
-                WP_PRAGMA_UNROLL
-                for (int si = 0; si < BM; si++)
-                    WP_PRAGMA_UNROLL
-                for (int sj = 0; sj < BN; sj++)
-                    sum[si][sj] = muladd<T>(a_reg[si], b_reg[sj], sum[si][sj]);
-            }
-        } else {
-            for (int k = 0; k < K; k++) {
-                const int ka = k * sa1;
-                const int kb = k * sb0;
-
-                T a_reg[BM];
-                WP_PRAGMA_UNROLL
-                for (int si = 0; si < BM; si++) {
-                    if constexpr (aligned_m)
-                        a_reg[si] = T(a_ptr[a_offsets[si] + ka]);
-                    else
-                        a_reg[si] = (base_i + si < M) ? T(a_ptr[a_offsets[si] + ka]) : T(0);
-                }
-
-                T b_reg[BN];
-                WP_PRAGMA_UNROLL
-                for (int sj = 0; sj < BN; sj++) {
-                    if constexpr (aligned_n)
-                        b_reg[sj] = T(b_ptr[kb + b_offsets[sj]]);
-                    else
-                        b_reg[sj] = (base_j + sj < N) ? T(b_ptr[kb + b_offsets[sj]]) : T(0);
-                }
-
-                WP_PRAGMA_UNROLL
-                for (int si = 0; si < BM; si++)
-                    WP_PRAGMA_UNROLL
-                for (int sj = 0; sj < BN; sj++)
-                    sum[si][sj] = muladd<T>(a_reg[si], b_reg[sj], sum[si][sj]);
-            }
-        }
-
-        // Store results with direct pointer arithmetic
-        WP_PRAGMA_UNROLL
-        for (int si = 0; si < BM; si++) {
-            WP_PRAGMA_UNROLL
-            for (int sj = 0; sj < BN; sj++) {
-                if constexpr (aligned_m && aligned_n) {
-                    const int idx = (base_i + si) * sc0 + (base_j + sj) * sc1;
-                    if constexpr (Accumulate)
-                        c_ptr[idx] = ElemC(alpha * sum[si][sj] + beta * T(c_ptr[idx]));
-                    else
-                        c_ptr[idx] = ElemC(alpha * sum[si][sj]);
-                } else {
-                    if (base_i + si < M && base_j + sj < N) {
-                        const int idx = (base_i + si) * sc0 + (base_j + sj) * sc1;
-                        if constexpr (Accumulate)
-                            c_ptr[idx] = ElemC(alpha * sum[si][sj] + beta * T(c_ptr[idx]));
-                        else
-                            c_ptr[idx] = ElemC(alpha * sum[si][sj]);
-                    }
-                }
-            }
-        }
-    }
-}
-
-// Scalar Cholesky factorization.
-// Upper=false: A = L L^T, L is lower triangular
-// Upper=true:  A = U^T U, U is upper triangular
-template <bool Upper, typename TileA, typename TileOut>
-inline CUDA_CALLABLE void scalar_cholesky_impl(TileA& A, TileOut& Out)
-{
-    using T = typename TileA::Type;
-    constexpr int n = TileA::Layout::Shape::dim(1);
-
-    // Helper: index into the output triangle.
-    // Lower: Out(row, col), Upper: Out(col, row)
-    auto idx = [](int row, int col) { return Upper ? tile_coord(col, row) : tile_coord(row, col); };
-
-    for (int j = 0; j < n; ++j) {
-        T s = A.data(tile_coord(j, j));
-
-        for (int k = 0; k < j; ++k) {
-            T r = Out.data(idx(j, k));
-            s -= r * r;
-        }
-
-        s = wp::sqrt(s);
-        T invS = 1.0 / s;
-
-        Out.data(idx(j, j)) = s;
-
-        for (int i = j + 1; i < n; ++i) {
-            s = Upper ? A.data(tile_coord(j, i)) : A.data(tile_coord(i, j));
-
-            for (int k = 0; k < j; ++k) {
-                s -= Out.data(idx(i, k)) * Out.data(idx(j, k));
-            }
-
-            Out.data(idx(i, j)) = s * invS;
-        }
-
-        // zero out the opposite triangle
-        for (int k = j + 1; k < n; ++k) {
-            Out.data(idx(j, k)) = T {};
-        }
-    }
-}
-
-// Writes into X
-template <bool Upper, typename TileA, typename TileX, typename TileY>
-inline CUDA_CALLABLE void scalar_cholesky_forward_substitution(TileA& A, TileX& X, TileY& Y)
-{
-    using T = typename TileA::Type;
-
-    auto idx = [](int row, int col) { return Upper ? tile_coord(col, row) : tile_coord(row, col); };
-
-    if constexpr (TileY::Layout::Shape::N == 1) {
-        constexpr int n = TileA::Layout::Shape::dim(1);
-
-        for (int i = 0; i < n; ++i) {
-            T s = Y.data(tile_coord(i));
-
-            for (int j = 0; j < i; ++j)
-                s -= A.data(idx(i, j)) * X.data(tile_coord(j));
-
-            T diag = A.data(idx(i, i));
-            X.data(tile_coord(i)) = (diag != T(0.0f)) ? s / diag : s;
-        }
-    } else if constexpr (TileY::Layout::Shape::N == 2) {
-        constexpr int n = TileA::Layout::Shape::dim(1);
-        constexpr int m = TileY::Layout::Shape::dim(1);
-
-        for (int k = 0; k < m; ++k) {
-            for (int i = 0; i < n; ++i) {
-                T s = Y.data(tile_coord(i, k));
-
-                for (int j = 0; j < i; ++j)
-                    s -= A.data(idx(i, j)) * X.data(tile_coord(j, k));
-
-                T diag = A.data(idx(i, i));
-                X.data(tile_coord(i, k)) = (diag != T(0.0f)) ? s / diag : s;
-            }
-        }
-    }
-}
-
-// Reads and writes X
-template <bool Upper, typename TileA, typename TileX>
-inline CUDA_CALLABLE void scalar_cholesky_back_substitution(TileA& A, TileX& X)
-{
-    using T = typename TileA::Type;
-
-    auto idx = [](int row, int col) { return Upper ? tile_coord(row, col) : tile_coord(col, row); };
-
-    if constexpr (TileX::Layout::Shape::N == 1) {
-        constexpr int n = TileA::Layout::Shape::dim(1);
-
-        for (int i = n - 1; i >= 0; --i) {
-            T s = X.data(tile_coord(i));
-
-            for (int j = i + 1; j < n; ++j)
-                s -= A.data(idx(i, j)) * X.data(tile_coord(j));
-
-            T diag = A.data(idx(i, i));
-            X.data(tile_coord(i)) = (diag != T(0.0f)) ? s / diag : s;
-        }
-    } else if constexpr (TileX::Layout::Shape::N == 2) {
-        constexpr int n = TileA::Layout::Shape::dim(1);
-        constexpr int m = TileX::Layout::Shape::dim(1);
-
-        for (int k = 0; k < m; ++k) {
-            for (int i = n - 1; i >= 0; --i) {
-                T s = X.data(tile_coord(i, k));
-
-                for (int j = i + 1; j < n; ++j)
-                    s -= A.data(idx(i, j)) * X.data(tile_coord(j, k));
-
-                T diag = A.data(idx(i, i));
-                X.data(tile_coord(i, k)) = (diag != T(0.0f)) ? s / diag : s;
-            }
-        }
-    }
-}
-
-template <bool Upper, typename TileA, typename TileX, typename TileY>
-inline CUDA_CALLABLE void scalar_cholesky_solve(TileA& A, TileX& X, TileY& Y)
-{
-    scalar_cholesky_forward_substitution<Upper>(A, X, Y);
-    scalar_cholesky_back_substitution<Upper>(A, X);
-}
-
-
-}  // namespace partition_gemm
-
-
-// tile_matmul: C = alpha * A @ B (does not read from C)
-template <
-    typename Fwd,
-    typename AdjA,
-    typename AdjB,
-    typename TileA,
-    typename TileB,
-    typename TileC,
-    typename Alpha,
-    typename Beta>
-TileC& tile_matmul(
-    Fwd fun_forward, AdjA fun_backward_A, AdjB fun_backward_B, TileA& A, TileB& B, TileC& C, Alpha& alpha, Beta& beta
-)
-{
-    using ShapeA = typename TileA::Layout::Shape;
-    using ShapeB = typename TileB::Layout::Shape;
-    using ShapeC = typename TileC::Layout::Shape;
-
-    static_assert(ShapeA::N == 2, "Expected ShapeA::N == 2");
-    static_assert(ShapeB::N == 2, "Expected ShapeB::N == 2");
-    static_assert(ShapeC::N == 2, "Expected ShapeC::N == 2");
-
-    static_assert(ShapeA::dim(1) == ShapeB::dim(0), "Expected ShapeA::dim(1) == ShapeB::dim(0)");
-    static_assert(ShapeC::dim(0) == ShapeA::dim(0), "Expected ShapeC::dim(0) == ShapeA::dim(0)");
-    static_assert(ShapeC::dim(1) == ShapeB::dim(1), "Expected ShapeC::dim(1) == ShapeB::dim(1)");
-
-    using T = typename TileC::Type;
-
-    T alphaT = T(alpha);
-    T betaT = T(beta);
-
-#if !defined(__CUDA_ARCH__) || WP_ENABLE_MATHDX == 0
-    partitioned_gemm::scalar_matmul<false, typename TileA::Layout, typename TileB::Layout, typename TileC::Layout>(
-        A.data, B.data, C.data, alphaT, betaT
-    );
-#else
-    if constexpr (wp_is_null_func<Fwd>::value) {
-        partitioned_gemm::scalar_matmul<false, typename TileA::Layout, typename TileB::Layout, typename TileC::Layout>(
-            A.data, B.data, C.data, alphaT, betaT
-        );
-    } else {
-        fun_forward(&alphaT, A.data.ptr, B.data.ptr, &betaT, C.data.ptr);
-    }
-#endif
-
-    WP_TILE_SYNC();
-
-    return C;
-}
-
-// tile_matmul_acc: C = alpha * A @ B + beta * C (accumulates into C)
-template <
-    typename Fwd,
-    typename AdjA,
-    typename AdjB,
-    typename TileA,
-    typename TileB,
-    typename TileC,
-    typename Alpha,
-    typename Beta>
-TileC& tile_matmul_acc(
-    Fwd fun_forward, AdjA fun_backward_A, AdjB fun_backward_B, TileA& A, TileB& B, TileC& C, Alpha& alpha, Beta& beta
-)
-{
-    using ShapeA = typename TileA::Layout::Shape;
-    using ShapeB = typename TileB::Layout::Shape;
-    using ShapeC = typename TileC::Layout::Shape;
-
-    static_assert(ShapeA::N == 2, "Expected ShapeA::N == 2");
-    static_assert(ShapeB::N == 2, "Expected ShapeB::N == 2");
-    static_assert(ShapeC::N == 2, "Expected ShapeC::N == 2");
-
-    static_assert(ShapeA::dim(1) == ShapeB::dim(0), "Expected ShapeA::dim(1) == ShapeB::dim(0)");
-    static_assert(ShapeC::dim(0) == ShapeA::dim(0), "Expected ShapeC::dim(0) == ShapeA::dim(0)");
-    static_assert(ShapeC::dim(1) == ShapeB::dim(1), "Expected ShapeC::dim(1) == ShapeB::dim(1)");
-
-    using T = typename TileC::Type;
-
-    T alphaT = T(alpha);
-    T betaT = T(beta);
-
-#if !defined(__CUDA_ARCH__) || WP_ENABLE_MATHDX == 0
-    partitioned_gemm::scalar_matmul<true, typename TileA::Layout, typename TileB::Layout, typename TileC::Layout>(
-        A.data, B.data, C.data, alphaT, betaT
-    );
-#else
-    if constexpr (wp_is_null_func<Fwd>::value) {
-        partitioned_gemm::scalar_matmul<true, typename TileA::Layout, typename TileB::Layout, typename TileC::Layout>(
-            A.data, B.data, C.data, alphaT, betaT
-        );
-    } else {
-        fun_forward(&alphaT, A.data.ptr, B.data.ptr, &betaT, C.data.ptr);
-    }
-#endif
-
-    WP_TILE_SYNC();
-
-    return C;
-}
-
-
-// backward for tile_matmul_acc (the wp.tile_matmul(a, b, out) syntax)
-template <
-    typename Fwd,
-    typename AdjA,
-    typename AdjB,
-    typename TileA,
-    typename TileB,
-    typename TileC,
-    typename Alpha,
-    typename Beta,
-    typename AdjAlpha,
-    typename AdjBeta>
-void adj_tile_matmul_acc(
-    Fwd fun_forward,
-    AdjA fun_backward_A,
-    AdjB fun_backward_B,
-    TileA& A,
-    TileB& B,
-    TileC& C,
-    Alpha& alpha,
-    Beta& beta,
-    Fwd adj_fun_forward,
-    AdjA adj_fun_backward_A,
-    AdjB adj_fun_backward_B,
-    TileA& adj_A,
-    TileB& adj_B,
-    TileC& adj_C,
-    AdjAlpha& adj_alpha,
-    AdjBeta& adj_beta
-)
-{
-    using T_A = typename TileA::Type;
-    using T_B = typename TileB::Type;
-    using T_C = typename TileC::Type;
-
-    T_A alpha_A = T_A(alpha);
-    T_A beta_A = T_A(1.0);
-    T_B alpha_B = T_B(alpha);
-    T_B beta_B = T_B(1.0);
-
-#if !defined(__CUDA_ARCH__) || WP_ENABLE_MATHDX == 0
-    auto At = tile_transpose(A);
-    auto Bt = tile_transpose(B);
-
-    // Backward always accumulates into gradients (beta=1.0)
-    partitioned_gemm::scalar_matmul<
-        true, typename TileC::Layout, typename decltype(Bt)::Layout, typename TileA::Layout>(
-        adj_C.grad, Bt.data, adj_A.grad, alpha_A, beta_A
-    );
-    partitioned_gemm::scalar_matmul<
-        true, typename decltype(At)::Layout, typename TileC::Layout, typename TileB::Layout>(
-        At.data, adj_C.grad, adj_B.grad, alpha_B, beta_B
-    );
-#else
-    if constexpr (wp_is_null_func<Fwd>::value) {
-        auto At = tile_transpose(A);
-        auto Bt = tile_transpose(B);
-
-        partitioned_gemm::scalar_matmul<
-            true, typename TileC::Layout, typename decltype(Bt)::Layout, typename TileA::Layout>(
-            adj_C.grad, Bt.data, adj_A.grad, alpha_A, beta_A
-        );
-        partitioned_gemm::scalar_matmul<
-            true, typename decltype(At)::Layout, typename TileC::Layout, typename TileB::Layout>(
-            At.data, adj_C.grad, adj_B.grad, alpha_B, beta_B
-        );
-    } else {
-        fun_backward_A(&alpha_A, adj_C.grad.ptr, B.data.ptr, &beta_A, adj_A.grad.ptr);
-        fun_backward_B(&alpha_B, A.data.ptr, adj_C.grad.ptr, &beta_B, adj_B.grad.ptr);
-    }
-#endif
-
-    if (T_C(beta) != T_C(1.0)) {
-        for (int i = WP_TILE_THREAD_IDX; i < TileC::Layout::Size; i += WP_TILE_BLOCK_DIM)
-            adj_C.grad(i) *= T_C(beta);
-    }
-
-    WP_TILE_SYNC();
-}
-
-// backward for tile_matmul (the out = wp.tile_matmul(a, b) syntax)
-template <
-    typename Fwd,
-    typename AdjA,
-    typename AdjB,
-    typename TileA,
-    typename TileB,
-    typename TileC,
-    typename Alpha,
-    typename Beta,
-    typename AdjAlpha,
-    typename AdjBeta>
-void adj_tile_matmul(
-    Fwd fun_forward,
-    AdjA fun_backward_A,
-    AdjB fun_backward_B,
-    TileA& A,
-    TileB& B,
-    TileC& C,
-    Alpha& alpha,
-    Beta& beta,
-    Fwd adj_fun_forward,
-    AdjA adj_fun_backward_A,
-    AdjB adj_fun_backward_B,
-    TileA& adj_A,
-    TileB& adj_B,
-    TileC& adj_C,
-    AdjAlpha& adj_alpha,
-    AdjBeta& adj_beta,
-    TileC& adj_ret
-)
-{
-    using T_A = typename TileA::Type;
-    using T_B = typename TileB::Type;
-    using T_C = typename TileC::Type;
-
-    T_A alpha_A = T_A(alpha);
-    T_A beta_A = T_A(1.0);
-    T_B alpha_B = T_B(alpha);
-    T_B beta_B = T_B(1.0);
-
-#if !defined(__CUDA_ARCH__) || WP_ENABLE_MATHDX == 0
-    auto At = tile_transpose(A);
-    auto Bt = tile_transpose(B);
-
-    // Backward always accumulates into gradients (beta=1.0)
-    partitioned_gemm::scalar_matmul<
-        true, typename TileC::Layout, typename decltype(Bt)::Layout, typename TileA::Layout>(
-        adj_C.grad, Bt.data, adj_A.grad, alpha_A, beta_A
-    );
-    partitioned_gemm::scalar_matmul<
-        true, typename decltype(At)::Layout, typename TileC::Layout, typename TileB::Layout>(
-        At.data, adj_C.grad, adj_B.grad, alpha_B, beta_B
-    );
-#else
-    if constexpr (wp_is_null_func<Fwd>::value) {
-        auto At = tile_transpose(A);
-        auto Bt = tile_transpose(B);
-
-        partitioned_gemm::scalar_matmul<
-            true, typename TileC::Layout, typename decltype(Bt)::Layout, typename TileA::Layout>(
-            adj_C.grad, Bt.data, adj_A.grad, alpha_A, beta_A
-        );
-        partitioned_gemm::scalar_matmul<
-            true, typename decltype(At)::Layout, typename TileC::Layout, typename TileB::Layout>(
-            At.data, adj_C.grad, adj_B.grad, alpha_B, beta_B
-        );
-    } else {
-        fun_backward_A(&alpha_A, adj_C.grad.ptr, B.data.ptr, &beta_A, adj_A.grad.ptr);
-        fun_backward_B(&alpha_B, A.data.ptr, adj_C.grad.ptr, &beta_B, adj_B.grad.ptr);
-    }
-#endif
-
-    WP_TILE_SYNC();
-}
-
-#if !defined(__CUDA_ARCH__) || WP_ENABLE_MATHDX == 0
-
-#define tile_fft()
-#define tile_ifft()
-
-#define adj_tile_fft()
-#define adj_tile_ifft()
-
-#else
-
-// TODO(lcambier): use a properly overaligned complex type that matches cuFFTDx's expectation
-// and remove the need for __align__(16) dtypes data[...]
-// backward_function_name is the LTO for the inverse direction, used by the adjoint
-#define tile_fft(function_name, backward_function_name, dtype, shared_memory_size, batch_size, ept, Xinout) \
-     do { \
-         void function_name(dtype*, char*); \
-         char* buffer = (char*)wp::tile_shared_storage_t::alloc(shared_memory_size); \
-         __align__(16) dtype data[ept]; \
-         for(int b = 0; b < (int)batch_size; b++) { \
-             dtype* inout = Xinout.data + (int)b * (int)ept; \
-             memcpy(data, inout, sizeof(dtype) * ept); \
-             function_name(data, buffer); \
-             memcpy(inout, data, sizeof(dtype) * ept); \
-             WP_TILE_SYNC(); \
-         } \
-         wp::tile_shared_storage_t::alloc(-shared_memory_size); \
-     } while (0)
-
-#define tile_ifft tile_fft
-
-// The adjoint of FFT is IFFT, so we use backward_function_name (the IFFT LTO) on adj_Xinout
-// adj_function_name, adj_backward_function_name, adj_dtype, adj_shared_memory_size, adj_batch_size, adj_ept are ignored
-
-#define adj_tile_fft(                                                                                                  \
-    function_name, backward_function_name, dtype, shared_memory_size, batch_size, ept, Xinout, adj_function_name,      \
-    adj_backward_function_name, adj_dtype, adj_shared_memory_size, adj_batch_size, adj_ept, adj_Xinout                 \
-) \
-     do { \
-         tile_fft(backward_function_name, function_name, dtype, shared_memory_size, batch_size, ept, adj_Xinout); \
-     } while (0)
-
-// The adjoint of IFFT is FFT, so we use backward_function_name (the FFT LTO) on adj_Xinout
-#define adj_tile_ifft(                                                                                                 \
-    function_name, backward_function_name, dtype, shared_memory_size, batch_size, ept, Xinout, adj_function_name,      \
-    adj_backward_function_name, adj_dtype, adj_shared_memory_size, adj_batch_size, adj_ept, adj_Xinout                 \
-) \
-     do { \
-         tile_fft(backward_function_name, function_name, dtype, shared_memory_size, batch_size, ept, adj_Xinout); \
-     } while (0)
-
-#endif  // !defined(__CUDA_ARCH__)
-
-// Cholesky factorization (out-of-place) implementation.
-// Upper=false: produces lower-triangular L s.t. A = L L^T, zeros upper triangle.
-// Upper=true:  produces upper-triangular U s.t. A = U^T U, zeros lower triangle.
-template <bool Upper, typename Fwd, typename TileA, typename TileOut>
-CUDA_CALLABLE TileOut& tile_cholesky_impl(Fwd fun_forward, TileA& A, TileOut& Out)
-{
-    static_assert(TileA::Layout::Shape::N == 2, "Expected TileA::Layout::Shape::N == 2");
-    static_assert(TileOut::Layout::Shape::N == 2, "Expected TileOut::Layout::Shape::N == 2");
-
-    static_assert(TileA::Layout::Shape::dim(0) == TileA::Layout::Shape::dim(1), "Expected TileA to be square");
-    static_assert(TileOut::Layout::Shape::dim(0) == TileOut::Layout::Shape::dim(1), "Expected TileOut to be square");
-    static_assert(
-        TileA::Layout::Shape::dim(0) == TileOut::Layout::Shape::dim(0),
-        "Expected A and Out to have the same number of rows"
-    );
-    static_assert(
-        TileA::Layout::Shape::dim(1) == TileOut::Layout::Shape::dim(1),
-        "Expected A and Out to have the same number of columns"
-    );
-
-    Out = A;
-
-#if !defined(__CUDA_ARCH__) || WP_ENABLE_MATHDX == 0
-
-    partitioned_gemm::scalar_cholesky_impl<Upper>(A, Out);
-
-#else
-
-    // TODO: for batched Cholesky, need one info per batch
-    __shared__ int info[1];
-
-    if (WP_TILE_THREAD_IDX == 0) {
-        info[0] = 0;
-    }
-
-    WP_TILE_SYNC();
-
-    fun_forward(Out.data.ptr, info);
-
-    WP_TILE_SYNC();
-
-    // TODO: for batched Cholesky, check all batches
-#if defined(_DEBUG)
-    if (WP_TILE_THREAD_IDX == 0 && info[0] != 0) {
-        printf("Non-zero status in Cholesky factorization, got %d\n", info[0]);
-    }
-#endif
-
-    // Zero-out the opposite triangular part
-    WP_PRAGMA_UNROLL
-    for (int i = WP_TILE_THREAD_IDX; i < TileOut::Layout::Size; i += WP_TILE_BLOCK_DIM) {
-        auto c = TileOut::Layout::coord_from_linear(i);
-
-        if (Upper ? (c[0] > c[1]) : (c[0] < c[1]))
-            Out.data(c) = 0.0;
-    }
-
-    WP_TILE_SYNC();
-
-#endif
-
-    return Out;
-}
-
-// Cholesky factorization (inplace) implementation.
-template <bool Upper, typename Fwd, typename TileA>
-CUDA_CALLABLE void tile_cholesky_inplace_impl(Fwd fun_forward, TileA& A)
-{
-    static_assert(TileA::Layout::Shape::N == 2, "Expected TileA::Layout::Shape::N == 2");
-    static_assert(TileA::Layout::Shape::dim(0) == TileA::Layout::Shape::dim(1), "Expected TileA to be square");
-
-#if !defined(__CUDA_ARCH__) || WP_ENABLE_MATHDX == 0
-
-    partitioned_gemm::scalar_cholesky_impl<Upper>(A, A);
-
-#else
-
-    // TODO: for batched Cholesky, need one info per batch
-    __shared__ int info[1];
-
-    if (WP_TILE_THREAD_IDX == 0) {
-        info[0] = 0;
-    }
-
-    WP_TILE_SYNC();
-
-    fun_forward(A.data.ptr, info);
-
-    WP_TILE_SYNC();
-
-    // TODO: for batched Cholesky, check all batches
-#if defined(_DEBUG)
-    if (WP_TILE_THREAD_IDX == 0 && info[0] != 0) {
-        printf("Non-zero status in Cholesky factorization, got %d\n", info[0]);
-    }
-#endif
-
-    // Zero-out the opposite triangular part
-    WP_PRAGMA_UNROLL
-    for (int i = WP_TILE_THREAD_IDX; i < TileA::Layout::Size; i += WP_TILE_BLOCK_DIM) {
-        auto c = TileA::Layout::coord_from_linear(i);
-
-        if (Upper ? (c[0] > c[1]) : (c[0] < c[1]))
-            A.data(c) = 0.0;
-    }
-
-    WP_TILE_SYNC();
-
-#endif
-}
-
-// Cholesky (out-of-place): tile_cholesky<false>(...) for lower, tile_cholesky<true>(...) for upper
-template <bool Upper, typename Fwd, typename TileA, typename TileOut>
-CUDA_CALLABLE TileOut& tile_cholesky(Fwd fun_forward, TileA& A, TileOut& Out)
-{
-    return tile_cholesky_impl<Upper>(fun_forward, A, Out);
-}
-
-// Cholesky (inplace): tile_cholesky_inplace<false>(...) for lower, tile_cholesky_inplace<true>(...) for upper
-template <bool Upper, typename Fwd, typename TileA> CUDA_CALLABLE void tile_cholesky_inplace(Fwd fun_forward, TileA& A)
-{
-    tile_cholesky_inplace_impl<Upper>(fun_forward, A);
-}
-
-#define adj_tile_cholesky(function_name, A, Out, adj_function_name, adj_A, adj_Out, adj_ret) \
-     do { \
-         assert(false); \
-     } while (0)
-
-#define adj_tile_cholesky_inplace(function_name, A, adj_function_name, adj_A) \
-     do { \
-         assert(false); \
-     } while (0)
-
-template <bool Upper, typename Fwd, typename TileA, typename TileY, typename TileX>
-TileX& tile_cholesky_solve(Fwd fun_forward, TileA& A, TileY& Y, TileX& X)
-{
-    // Copy y to x
-
-    X = Y;
-
-#if !defined(__CUDA_ARCH__) || WP_ENABLE_MATHDX == 0
-
-    partitioned_gemm::scalar_cholesky_solve<Upper>(A, X, Y);
-
-#else
-
-    // Call cholesky solve on A & x
-
-    WP_TILE_SYNC();
-
-    fun_forward(A.data.ptr, X.data.ptr);
-
-    WP_TILE_SYNC();
-
-#endif
-
-    return X;
-}
-
-template <bool Upper, typename Fwd, typename TileA, typename TileY>
-void tile_cholesky_solve_inplace(Fwd fun_forward, TileA& A, TileY& Y)
-{
-#if !defined(__CUDA_ARCH__) || WP_ENABLE_MATHDX == 0
-
-    partitioned_gemm::scalar_cholesky_solve<Upper>(A, Y, Y);
-
-#else
-
-    // Call cholesky solve on A & y
-    fun_forward(A.data.ptr, Y.data.ptr);
-
-    WP_TILE_SYNC();
-
-#endif
-}
-
-#define adj_tile_cholesky_solve(function_name, A, Y, X, adj_function_name, adj_A, adj_Y, adj_X, adj_ret) \
-     do { \
-         assert(false); \
-     } while (0)
-
-#define adj_tile_cholesky_solve_inplace(function_name, A, Y, adj_function_name, adj_A, adj_Y) \
-     do { \
-         assert(false); \
-     } while (0)
-
-
-template <typename Fwd, typename TileL, typename TileY, typename TileZ>
-TileZ& tile_lower_solve(Fwd fun_forward, TileL& L, TileY& y, TileZ& z)
-{
-    // Copy y to z
-    z = y;
-
-#if !defined(__CUDA_ARCH__) || WP_ENABLE_MATHDX == 0
-
-    partitioned_gemm::scalar_cholesky_forward_substitution<false>(L, z, y);
-
-#else
-
-    // Call cholesky solve on L & z
-
-    WP_TILE_SYNC();
-
-    fun_forward(L.data.ptr, z.data.ptr);
-
-    WP_TILE_SYNC();
-
-#endif
-
-    return z;
-}
-
-template <typename Fwd, typename TileL, typename TileY>
-void tile_lower_solve_inplace(Fwd fun_forward, TileL& L, TileY& y)
-{
-#if !defined(__CUDA_ARCH__) || WP_ENABLE_MATHDX == 0
-
-    partitioned_gemm::scalar_cholesky_forward_substitution<false>(L, y, y);
-
-#else
-
-    // Call cholesky solve on L & y
-
-    WP_TILE_SYNC();
-
-    fun_forward(L.data.ptr, y.data.ptr);
-
-    WP_TILE_SYNC();
-
-#endif
-}
-
-#define adj_tile_lower_solve(function_name, L, y, z, adj_function_name, adj_L, adj_y, adj_z, adj_ret) \
-     do { \
-         assert(false); \
-     } while (0)
-
-#define adj_tile_lower_solve_inplace(function_name, L, y, adj_function_name, adj_L, adj_y) \
-     do { \
-         assert(false); \
-     } while (0)
-
-
-template <typename Fwd, typename TileU, typename TileZ, typename TileX>
-TileX& tile_upper_solve(Fwd fun_forward, TileU& U, TileZ& z, TileX& x)
-{
-    // Copy z to x
-    x = z;
-
-#if !defined(__CUDA_ARCH__) || WP_ENABLE_MATHDX == 0
-
-    auto L = tile_transpose(U);
-    partitioned_gemm::scalar_cholesky_back_substitution<false>(L, x);
-
-#else
-
-    // Call cholesky solve on U & x
-
-    WP_TILE_SYNC();
-
-    fun_forward(U.data.ptr, x.data.ptr);
-
-    WP_TILE_SYNC();
-
-#endif
-
-    return x;
-}
-
-template <typename Fwd, typename TileU, typename TileZ>
-void tile_upper_solve_inplace(Fwd fun_forward, TileU& U, TileZ& z)
-{
-
-#if !defined(__CUDA_ARCH__) || WP_ENABLE_MATHDX == 0
-
-    auto L = tile_transpose(U);
-    partitioned_gemm::scalar_cholesky_back_substitution<false>(L, z);
-
-#else
-
-    // Call cholesky solve on U & z
-
-    WP_TILE_SYNC();
-
-    fun_forward(U.data.ptr, z.data.ptr);
-
-    WP_TILE_SYNC();
-
-#endif
-}
-
-#define adj_tile_upper_solve(function_name, U, z, x, adj_function_name, adj_U, adj_z, adj_x, adj_ret) \
-     do { \
-         assert(false); \
-     } while (0)
-
-#define adj_tile_upper_solve_inplace(function_name, U, z, adj_function_name, adj_U, adj_z) \
-     do { \
-         assert(false); \
-     } while (0)
-
+// FFT / IFFT macros and implementations live in tile_fft.h. They forward to
+// `wp::tile_fft_entry`, which selects between CPU sequential, GPU cooperative,
+// or cuFFTDx LTO at template-instantiation time based on `wp_is_null_func`.
+// tile_fft.h opens its own `namespace wp { ... }`, so we close the surrounding
+// one to avoid nesting it as `wp::wp`.
+}  // namespace wp
+#include "tile_fft.h"
+namespace wp {
 
 template <typename Tile> inline CUDA_CALLABLE auto tile_transpose(Tile& t)
 {
@@ -5725,6 +5354,57 @@ inline CUDA_CALLABLE auto tile_view(Tile& t, Indices... indices)
 }
 
 
+// Gather along a single axis: out[..., k, ...] = src[..., indices[k], ...].
+// `indices` is a 1D tile of integers whose length equals the output extent along
+// `axis`. The result is a register tile (a fresh copy, not an alias of `src`).
+template <unsigned... Shape, typename Tile, typename IndicesTile>
+inline CUDA_CALLABLE auto tile_slice_indexed(Tile& src, IndicesTile& indices, int axis)
+{
+    using T = typename Tile::Type;
+    using SrcShape = typename Tile::Layout::Shape;
+    auto out = tile_register_t<T, tile_layout_register_t<tile_shape_t<Shape...>>>();
+
+    out.apply([&](int reg, auto c) {
+        auto sc = c;
+        // wrap negative indices against the source axis length (NumPy semantics)
+        int idx = indices.data(c[axis]);
+        if (idx < 0)
+            idx += SrcShape::dim(axis);
+        sc.indices[axis] = idx;
+        out.data[reg] = src.data(sc);
+    });
+
+    return out;
+}
+
+template <unsigned... Shape, typename Tile, typename IndicesTile, typename AdjTile>
+inline CUDA_CALLABLE void adj_tile_slice_indexed(
+    Tile& src, IndicesTile& indices, int axis, Tile& adj_src, IndicesTile& adj_indices, int adj_axis, AdjTile& adj_ret
+)
+{
+    // scatter gradients from the gathered result back onto the selected source
+    // rows; multiple output rows may map to the same source row (duplicate
+    // indices) so the accumulation must be atomic
+    if (src.grad.ptr == nullptr)
+        return;
+
+    using SrcShape = typename Tile::Layout::Shape;
+    auto adj_ret_reg = adj_ret.grad_to_register();
+
+    adj_ret_reg.apply([&](int reg, auto c) {
+        auto sc = c;
+        // wrap negative indices to match the forward gather
+        int idx = indices.data(c[axis]);
+        if (idx < 0)
+            idx += SrcShape::dim(axis);
+        sc.indices[axis] = idx;
+        tile_adj_atomic_add_value(&src.grad(sc), adj_ret_reg.data[reg]);
+    });
+
+    WP_TILE_SYNC();
+}
+
+
 template <typename ReturnTile, typename Tile> inline CUDA_CALLABLE auto tile_squeeze(Tile& t)
 {
     // ReturnTile layout is set in builtins.py
@@ -5795,12 +5475,19 @@ template <typename Tile, typename AdjTile, typename AdjReturnTile>
 inline CUDA_CALLABLE void adj_tile_astype(Tile& t, AdjTile& adj_t, AdjReturnTile& adj_ret)
 {
     // gradients only flow between float conversions
-    if constexpr ((is_same<typename AdjTile::Type, wp::float16>::value
-                   || is_same<typename AdjTile::Type, wp::float32>::value
-                   || is_same<typename AdjTile::Type, wp::float64>::value)
-                  && (is_same<typename AdjReturnTile::Type, wp::float16>::value
-                      || is_same<typename AdjReturnTile::Type, wp::float32>::value
-                      || is_same<typename AdjReturnTile::Type, wp::float64>::value)) {
+    if constexpr (
+        (is_same<typename AdjTile::Type, wp::float16>::value
+#ifndef WP_NO_BFLOAT16
+         || is_same<typename AdjTile::Type, wp::bfloat16>::value
+#endif
+         || is_same<typename AdjTile::Type, wp::float32>::value || is_same<typename AdjTile::Type, wp::float64>::value)
+        && (is_same<typename AdjReturnTile::Type, wp::float16>::value
+#ifndef WP_NO_BFLOAT16
+            || is_same<typename AdjReturnTile::Type, wp::bfloat16>::value
+#endif
+            || is_same<typename AdjReturnTile::Type, wp::float32>::value
+            || is_same<typename AdjReturnTile::Type, wp::float64>::value)
+    ) {
         auto adj_ret_reg = adj_ret.grad_to_register();
         auto adj_t_reg = tile_register_like<AdjTile>();
 
@@ -5813,6 +5500,78 @@ inline CUDA_CALLABLE void adj_tile_astype(Tile& t, AdjTile& adj_t, AdjReturnTile
 
         adj_t.grad_add(adj_t_reg);
     }
+}
+
+
+template <typename T, typename SharedLayout, bool Owner>
+inline CUDA_CALLABLE void assign(
+    tile_shared_t<T, SharedLayout, Owner>& dest,
+    const tile_register_t<T, tile_layout_register_t<typename SharedLayout::Shape>>& src
+)
+{
+    dest = src;
+}
+
+template <typename T, typename SharedLayout, bool Owner>
+inline CUDA_CALLABLE void adj_assign(
+    tile_shared_t<T, SharedLayout, Owner>& dest,
+    const tile_register_t<T, tile_layout_register_t<typename SharedLayout::Shape>>& src,
+    tile_shared_t<T, SharedLayout, Owner>& adj_dest,
+    tile_register_t<T, tile_layout_register_t<typename SharedLayout::Shape>>& adj_src
+)
+{
+    using RegLayout = tile_layout_register_t<typename SharedLayout::Shape>;
+
+    (void)src;
+    (void)adj_dest;
+
+    if (dest.grad.ptr == nullptr) {
+        return;
+    }
+
+    WP_PRAGMA_UNROLL
+    for (int i = 0; i < RegLayout::NumRegs; ++i) {
+        const int linear = RegLayout::linear_from_register(i);
+        if (!RegLayout::valid(linear))
+            break;
+
+        adj_src.data[i] += dest.grad(linear);
+    }
+
+    WP_TILE_SYNC();
+    // Overwritten destinations do not contribute to the pre-assignment dest value.
+    for (int i = WP_TILE_THREAD_IDX; i < SharedLayout::Size; i += WP_TILE_BLOCK_DIM) {
+        dest.grad(i) = T {};
+    }
+    WP_TILE_SYNC();
+}
+
+template <typename T, typename SharedLayout, bool Owner>
+inline CUDA_CALLABLE void assign(
+    tile_register_t<T, tile_layout_register_t<typename SharedLayout::Shape>>& dest,
+    const tile_shared_t<T, SharedLayout, Owner>& src
+)
+{
+    dest.assign(src.copy_to_register());
+}
+
+template <typename T, typename SharedLayout, bool Owner>
+inline CUDA_CALLABLE void adj_assign(
+    tile_register_t<T, tile_layout_register_t<typename SharedLayout::Shape>>& dest,
+    const tile_shared_t<T, SharedLayout, Owner>& src,
+    tile_register_t<T, tile_layout_register_t<typename SharedLayout::Shape>>& adj_dest,
+    tile_shared_t<T, SharedLayout, Owner>& adj_src
+)
+{
+    (void)dest;
+    (void)src;
+
+    if (adj_src.grad.ptr != nullptr) {
+        adj_src.grad_add(adj_dest);
+    }
+
+    // Overwritten destinations do not contribute to the pre-assignment dest value.
+    adj_dest.zero();
 }
 
 
@@ -6024,22 +5783,23 @@ inline CUDA_CALLABLE void adj_assign(
     }
 }
 
-template <typename TileA, typename TileB, typename Coord>
-inline CUDA_CALLABLE void tile_assign(TileA& dest, TileB& src, const Coord& offset)
+template <typename TileA, typename TileB, int N>
+inline CUDA_CALLABLE void tile_assign(TileA& dest, TileB& src, const tile_coord_t<N>& offset)
 {
-    using Layout = typename TileB::Layout;
+    // Snapshot the source into registers before any thread writes the
+    // destination: dest may be a view overlapping src (e.g. t[1:] = t[:-1]),
+    // and NumPy assignment semantics require every read to observe the
+    // pre-assignment source values.
+    auto staged = src.copy_to_register();
 
-    WP_PRAGMA_UNROLL
-    for (int t = WP_TILE_THREAD_IDX; t < Layout::Size; t += WP_TILE_BLOCK_DIM) {
-        auto c = Layout::coord_from_linear(t);
-        dest.data(c + offset) = src.data(c);
-    }
-
+    // ensure all reads complete before any writes to (potentially aliasing) dest
     WP_TILE_SYNC();
+
+    tile_assign(dest, staged, offset);
 }
 
-template <typename TileA, typename T, typename Layout, typename Coord>
-inline CUDA_CALLABLE void tile_assign(TileA& dest, tile_register_t<T, Layout>& src, const Coord& offset)
+template <typename TileA, typename T, typename Layout, int N>
+inline CUDA_CALLABLE void tile_assign(TileA& dest, tile_register_t<T, Layout>& src, const tile_coord_t<N>& offset)
 {
     WP_PRAGMA_UNROLL
     for (int reg = 0; reg < Layout::NumRegs; ++reg) {
@@ -6055,9 +5815,15 @@ inline CUDA_CALLABLE void tile_assign(TileA& dest, tile_register_t<T, Layout>& s
     WP_TILE_SYNC();
 }
 
-template <typename TileA, typename TileB, typename AdjTileA, typename AdjTileB, typename Coord, typename AdjCoord>
-inline CUDA_CALLABLE void
-adj_tile_assign(TileA& dest, TileB& src, Coord offset, AdjTileA& adj_dest, AdjTileB& adj_src, AdjCoord adj_offset)
+template <typename TileA, typename TileB, typename AdjTileA, typename AdjTileB, int N, int AdjN>
+inline CUDA_CALLABLE void adj_tile_assign(
+    TileA& dest,
+    TileB& src,
+    tile_coord_t<N> offset,
+    AdjTileA& adj_dest,
+    AdjTileB& adj_src,
+    tile_coord_t<AdjN> adj_offset
+)
 {
     using Layout = typename TileB::Layout;
 
@@ -6069,13 +5835,47 @@ adj_tile_assign(TileA& dest, TileB& src, Coord offset, AdjTileA& adj_dest, AdjTi
         return;
     }
 
+    // Stage the incoming gradients in registers before mutating anything:
+    // src may be a view overlapping dest (e.g. t[1:] = t[:-1]), so the reads,
+    // the zeroing, and the accumulation must not interleave.
+    // GradLayout covers the same source-view coordinates as Layout; it just
+    // iterates them in register order so staged values match accumulation.
+    using GradLayout = tile_layout_register_t<typename Layout::Shape>;
+    tile_register_t<typename TileA::Type, GradLayout> staged;
+
+    // linear_from_register() is monotone, so after the first invalid
+    // register slot all later slots are invalid too. The accumulation loop
+    // uses the same guard before reading staged.data[reg].
+    WP_PRAGMA_UNROLL
+    for (int reg = 0; reg < GradLayout::NumRegs; ++reg) {
+        int linear = GradLayout::linear_from_register(reg);
+        if (!GradLayout::valid(linear)) {
+            break;
+        }
+        staged.data[reg] = dest.grad(GradLayout::coord_from_linear(linear) + offset);
+    }
+
+    // all gradient reads must complete before the destination gradients are zeroed
+    WP_TILE_SYNC();
+
+    // Overwritten destinations do not contribute to the pre-assignment dest value.
+    // This Layout loop zeroes the same coordinate set staged above, only in
+    // the source tile layout order instead of register order.
     WP_PRAGMA_UNROLL
     for (int t = WP_TILE_THREAD_IDX; t < Layout::Size; t += WP_TILE_BLOCK_DIM) {
-        auto c = Layout::coord_from_linear(t);
-        auto dst_c = c + offset;
-        src.grad(c) += dest.grad(dst_c);
-        // Overwritten destinations do not contribute to the pre-assignment dest value.
-        dest.grad(dst_c) = typename TileA::Type {};
+        dest.grad(Layout::coord_from_linear(t) + offset) = typename TileA::Type {};
+    }
+
+    // zeroing must complete before accumulating into (potentially aliasing) src gradients
+    WP_TILE_SYNC();
+
+    WP_PRAGMA_UNROLL
+    for (int reg = 0; reg < GradLayout::NumRegs; ++reg) {
+        int linear = GradLayout::linear_from_register(reg);
+        if (!GradLayout::valid(linear)) {
+            break;
+        }
+        src.grad(GradLayout::coord_from_linear(linear)) += staged.data[reg];
     }
 
     WP_TILE_SYNC();
@@ -6088,15 +5888,15 @@ template <
     typename AdjTileA,
     typename AdjT,
     typename AdjLayout,
-    typename Coord,
-    typename AdjCoord>
+    int N,
+    int AdjN>
 inline CUDA_CALLABLE void adj_tile_assign(
     TileA& dest,
     tile_register_t<T, Layout>& src,
-    Coord offset,
+    tile_coord_t<N> offset,
     AdjTileA& adj_dest,
     tile_register_t<AdjT, AdjLayout>& adj_src,
-    AdjCoord adj_offset
+    tile_coord_t<AdjN> adj_offset
 )
 {
     static_assert(
@@ -6205,8 +6005,151 @@ template <typename TileA, typename TileB, typename TileC, typename AdjTileA, typ
 inline CUDA_CALLABLE void
 adj_tile_diag_add(TileA& a, TileB& b, TileC& c, AdjTileA& adj_a, AdjTileB& adj_b, AdjTileC& adj_c, AdjTileC& adj_ret)
 {
+    // MISSINGADJOINT: adj_a += adj_ret (element-wise); adj_b += diagonal of adj_ret
 }
 
+
+// ---------------------------------------------------------
+// Tile Stack
+// ---------------------------------------------------------
+
+template <typename T, int Capacity> struct tile_stack_t {
+    static_assert(Capacity > 0, "tile_stack_t capacity must be positive");
+
+    T* data;
+    int* count;
+
+    // Default constructor: null pointers so the destructor is a safe no-op.
+    // Used for adjoint variables which are never allocated.
+    inline CUDA_CALLABLE tile_stack_t()
+        : data(nullptr)
+        , count(nullptr)
+    {
+    }
+
+    // Move constructor: transfer ownership and nullify source so its destructor
+    // is a no-op. Required because the user-declared destructor suppresses
+    // implicit move generation, leaving only a copy constructor that would
+    // cause a double-free if NRVO is not applied in tile_stack_alloc().
+    inline CUDA_CALLABLE tile_stack_t(tile_stack_t&& other)
+        : data(other.data)
+        , count(other.count)
+    {
+        other.data = nullptr;
+        other.count = nullptr;
+    }
+
+    // Delete copy constructor: copying would duplicate the shared-memory
+    // pointers and cause a double-free when both objects are destroyed.
+    tile_stack_t(const tile_stack_t&) = delete;
+
+    // Assignment from int: initialize count and zero data.
+    // Follows the tile pattern where operator= handles initialization
+    // (cinit allocates, the forward call triggers init via assignment).
+    inline CUDA_CALLABLE tile_stack_t& operator=(int)
+    {
+        if (WP_TILE_THREAD_IDX == 0)
+            *count = 0;
+        for (int i = WP_TILE_THREAD_IDX; i < Capacity; i += WP_TILE_BLOCK_DIM)
+            data[i] = T {};
+        WP_TILE_SYNC();
+        return *this;
+    }
+
+    ~tile_stack_t()
+    {
+        // LIFO: free counter first (allocated last), then data.
+        // Null-pointer guard: adjoint variables are default-constructed with
+        // null pointers and must not decrement the allocator.
+        if (count)
+            tile_shared_storage_t::alloc(-tile_align(sizeof(int)));
+        if (data)
+            tile_shared_storage_t::alloc(-tile_align(sizeof(T) * Capacity));
+    }
+};
+
+// Allocate-only factory -- called from cinit() at declaration time.
+// Data and count are left uninitialized; the forward call initializes via operator=(int).
+template <typename T, int Capacity> inline CUDA_CALLABLE tile_stack_t<T, Capacity> tile_stack_alloc()
+{
+    tile_stack_t<T, Capacity> s;
+    s.data = (T*)tile_shared_storage_t::alloc(sizeof(T) * Capacity);
+    s.count = (int*)tile_shared_storage_t::alloc(sizeof(int));
+    return s;
+}
+
+// Forward call -- returns int{} (0); triggers operator=(int) on the already-allocated struct.
+template <typename T, int Capacity> inline CUDA_CALLABLE int tile_stack_init() { return int {}; }
+
+template <typename T, int Capacity>
+inline CUDA_CALLABLE int tile_stack_push(tile_stack_t<T, Capacity>& s, T value, bool has_value)
+{
+    // Leading barrier: ensures any preceding tile_stack_count reads of s.count
+    // are complete before this thread writes to s.count via atomic_add.
+    // Without this, a count read and a push write could race across threads.
+    WP_TILE_SYNC();
+    int idx = -1;
+    if (has_value) {
+        int old = wp::atomic_add(s.count, 1);
+        idx = old;
+        if (idx < Capacity)
+            s.data[idx] = value;
+    }
+    // Barrier ensures all atomic increments and data writes are visible.
+    WP_TILE_SYNC();
+    // Non-atomic clamp is safe: the preceding barrier guarantees all atomics are
+    // complete, and the following barrier ensures all threads see the clamped value
+    // before any subsequent operation.
+    if (WP_TILE_THREAD_IDX == 0 && *s.count > Capacity)
+        *s.count = Capacity;
+    WP_TILE_SYNC();
+    return (has_value && idx >= 0 && idx < Capacity) ? idx : -1;
+}
+
+template <typename T, int Capacity>
+inline CUDA_CALLABLE void tile_stack_pop(tile_stack_t<T, Capacity>& s, T& out_value, int& out_slot)
+{
+    // Leading barrier: see tile_stack_push comment.
+    WP_TILE_SYNC();
+    int old = wp::atomic_add(s.count, -1);
+    int slot = old - 1;
+    bool success = (slot >= 0 && slot < Capacity);
+    out_value = T {};
+    out_slot = success ? slot : -1;
+    if (success)
+        out_value = s.data[slot];
+    // Barrier ensures all atomic decrements and data reads are visible.
+    WP_TILE_SYNC();
+    // Count may be deeply negative (all threads decrement atomically).
+    // Non-atomic clamp is safe: barriers bracket this write (see push comment).
+    if (WP_TILE_THREAD_IDX == 0 && *s.count < 0)
+        *s.count = 0;
+    WP_TILE_SYNC();
+}
+
+template <typename T, int Capacity> inline CUDA_CALLABLE void tile_stack_clear(tile_stack_t<T, Capacity>& s)
+{
+    // Leading barrier: see tile_stack_push comment.
+    WP_TILE_SYNC();
+    if (WP_TILE_THREAD_IDX == 0)
+        *s.count = 0;
+    WP_TILE_SYNC();
+}
+
+template <typename T, int Capacity> inline CUDA_CALLABLE int tile_stack_count(tile_stack_t<T, Capacity>& s)
+{
+    // No WP_TILE_SYNC() needed here. Every operation that writes s.count
+    // (tile_stack_init, tile_stack_push, tile_stack_pop, tile_stack_clear)
+    // ends with WP_TILE_SYNC(), which acts as both a barrier and a shared
+    // memory fence. By the time any thread reaches this call the count is
+    // already stable and visible. Interleaved tile operations (tile_load,
+    // tile_matmul, etc.) also issue their own WP_TILE_SYNC() calls and
+    // cannot alias the stack's bump-allocated storage, so they do not
+    // invalidate this guarantee. Omitting the barriers means this function
+    // is not cooperative: it may be called by a single thread or from within
+    // a divergent branch without deadlocking.
+    return *s.count;
+}
 
 }  // namespace wp
 

@@ -11,10 +11,9 @@ from collections import defaultdict
 import numpy as np
 
 import warp as wp
+from warp._src.logger import log_error
 
 from .utils import tab10_color_map
-
-_wp_module_name_ = "warp.render.render_opengl"
 
 Mat44 = list[float] | list[list[float]] | np.ndarray
 
@@ -659,7 +658,7 @@ def check_gl_error():
 
     error = gl.glGetError()
     if error != gl.GL_NO_ERROR:
-        print(f"OpenGL error: {error}")
+        log_error(f"OpenGL error: {error}")
 
 
 class ShapeInstancer:
@@ -818,7 +817,7 @@ class ShapeInstancer:
             )
         else:
             self.instance_transforms = wp.array(
-                [(*pos, *rot) for pos, rot in zip(positions, rotations, strict=False)],
+                [(*pos, *rot) for pos, rot in zip(positions, rotations, strict=True)],
                 dtype=wp.transform,
                 device=self.device,
             )
@@ -1604,7 +1603,7 @@ class OpenGLRenderer:
             if all(tile_sizes[i][1] == tile_sizes[0][1] for i in range(n)):
                 # tiles all have the same height
                 self._tile_height = tile_sizes[0][1]
-            self._tile_viewports = [(x, y, w, h) for (x, y), (w, h) in zip(tile_positions, tile_sizes, strict=False)]
+            self._tile_viewports = [(x, y, w, h) for (x, y), (w, h) in zip(tile_positions, tile_sizes, strict=True)]
 
         if projection_matrices is None:
             projection_matrices = [None] * n
@@ -1728,7 +1727,7 @@ class OpenGLRenderer:
             )
 
             if gl.glCheckFramebufferStatus(gl.GL_FRAMEBUFFER) != gl.GL_FRAMEBUFFER_COMPLETE:
-                print("Framebuffer is not complete!", flush=True)
+                log_error("Framebuffer is not complete!")
                 gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, 0)
                 sys.exit(1)
 

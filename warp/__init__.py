@@ -17,12 +17,95 @@ element methods, and :mod:`warp.sparse` for sparse linear algebra.
 
 # isort: skip_file
 
+# Top-down Warp module declarations. These map the internal `warp._src` source
+# modules to the public Warp modules their kernels/functions/structs belong to.
+# This is the single place the mapping lives, including for the optional
+# subpackages (`warp.optim`, `warp.render`, `warp.fem`). Declaring everything
+# here — rather than in each subpackage's `__init__` — guarantees a mapping is in
+# effect before its source module is imported: Python runs this `__init__` to
+# completion before any `warp._src.*` submodule can be imported, and
+# `register_module_source` imports nothing, so constructs always register under
+# their public Warp module name on first creation. Keep this block at the very
+# top, since importing `warp._src.context` below eagerly creates Warp modules.
+from warp._src.module_registry import register_module_source as _register_module_source
+
+# Keep every declaration on a single line: ``warp._src.context.export_stubs``
+# parses this file line-by-line and only skips lines starting with the call
+# below, so a formatter-wrapped (multi-line) call would leak into the generated
+# stubs. ``# fmt: off`` stops the formatter from wrapping the longer lines.
+# fmt: off
+_register_module_source("warp.autograd", "warp._src.autograd")
+_register_module_source("warp.marching_cubes", "warp._src.marching_cubes")
+_register_module_source("warp.math", "warp._src.math")
+_register_module_source("warp.sparse", "warp._src.sparse")
+_register_module_source("warp.utils", "warp._src.utils")
+
+_register_module_source("warp.optim.adam", "warp._src.optim.adam")
+_register_module_source("warp.optim.linear", "warp._src.optim.linear")
+_register_module_source("warp.optim.sgd", "warp._src.optim.sgd")
+
+_register_module_source("warp.render.imgui_manager", "warp._src.render.imgui_manager")
+_register_module_source("warp.render.render_opengl", "warp._src.render.render_opengl")
+_register_module_source("warp.render.render_usd", "warp._src.render.render_usd")
+_register_module_source("warp.render.utils", "warp._src.render.utils")
+
+_register_module_source("warp.fem.adaptivity", "warp._src.fem.adaptivity")
+_register_module_source("warp.fem.cache", "warp._src.fem.cache")
+_register_module_source("warp.fem.dirichlet", "warp._src.fem.dirichlet")
+_register_module_source("warp.fem.domain", "warp._src.fem.domain")
+_register_module_source("warp.fem.field.field", "warp._src.fem.field.field")
+_register_module_source("warp.fem.field.nodal_field", "warp._src.fem.field.nodal_field")
+_register_module_source("warp.fem.field.restriction", "warp._src.fem.field.restriction")
+_register_module_source("warp.fem.field.virtual", "warp._src.fem.field.virtual")
+_register_module_source("warp.fem.geometry.adaptive_nanogrid", "warp._src.fem.geometry.adaptive_nanogrid")
+_register_module_source("warp.fem.geometry.closest_point", "warp._src.fem.geometry.closest_point")
+_register_module_source("warp.fem.geometry.deformed_geometry", "warp._src.fem.geometry.deformed_geometry")
+_register_module_source("warp.fem.geometry.element", "warp._src.fem.geometry.element")
+_register_module_source("warp.fem.geometry.geometry", "warp._src.fem.geometry.geometry")
+_register_module_source("warp.fem.geometry.grid_2d", "warp._src.fem.geometry.grid_2d")
+_register_module_source("warp.fem.geometry.grid_3d", "warp._src.fem.geometry.grid_3d")
+_register_module_source("warp.fem.geometry.hexmesh", "warp._src.fem.geometry.hexmesh")
+_register_module_source("warp.fem.geometry.nanogrid", "warp._src.fem.geometry.nanogrid")
+_register_module_source("warp.fem.geometry.partition", "warp._src.fem.geometry.partition")
+_register_module_source("warp.fem.geometry.quadmesh", "warp._src.fem.geometry.quadmesh")
+_register_module_source("warp.fem.geometry.tetmesh", "warp._src.fem.geometry.tetmesh")
+_register_module_source("warp.fem.geometry.trimesh", "warp._src.fem.geometry.trimesh")
+_register_module_source("warp.fem.integrate", "warp._src.fem.integrate")
+_register_module_source("warp.fem.linalg", "warp._src.fem.linalg")
+_register_module_source("warp.fem.operator", "warp._src.fem.operator")
+_register_module_source("warp.fem.polynomial", "warp._src.fem.polynomial")
+_register_module_source("warp.fem.quadrature.pic_quadrature", "warp._src.fem.quadrature.pic_quadrature")
+_register_module_source("warp.fem.quadrature.quadrature", "warp._src.fem.quadrature.quadrature")
+_register_module_source("warp.fem.space.basis_function_space", "warp._src.fem.space.basis_function_space")
+_register_module_source("warp.fem.space.basis_space", "warp._src.fem.space.basis_space")
+_register_module_source("warp.fem.space.dof_mapper", "warp._src.fem.space.dof_mapper")
+_register_module_source("warp.fem.space.function_space", "warp._src.fem.space.function_space")
+_register_module_source("warp.fem.space.grid_2d_function_space", "warp._src.fem.space.grid_2d_function_space")
+_register_module_source("warp.fem.space.grid_3d_function_space", "warp._src.fem.space.grid_3d_function_space")
+_register_module_source("warp.fem.space.hexmesh_function_space", "warp._src.fem.space.hexmesh_function_space")
+_register_module_source("warp.fem.space.nanogrid_function_space", "warp._src.fem.space.nanogrid_function_space")
+_register_module_source("warp.fem.space.partition", "warp._src.fem.space.partition")
+_register_module_source("warp.fem.space.quadmesh_function_space", "warp._src.fem.space.quadmesh_function_space")
+_register_module_source("warp.fem.space.restriction", "warp._src.fem.space.restriction")
+_register_module_source("warp.fem.space.shape.cube_shape_function", "warp._src.fem.space.shape.cube_shape_function")
+_register_module_source("warp.fem.space.shape.shape_function", "warp._src.fem.space.shape.shape_function")
+_register_module_source("warp.fem.space.shape.square_shape_function", "warp._src.fem.space.shape.square_shape_function")
+_register_module_source("warp.fem.space.shape.tet_shape_function", "warp._src.fem.space.shape.tet_shape_function")
+_register_module_source("warp.fem.space.shape.triangle_shape_function", "warp._src.fem.space.shape.triangle_shape_function")
+_register_module_source("warp.fem.space.tetmesh_function_space", "warp._src.fem.space.tetmesh_function_space")
+_register_module_source("warp.fem.space.topology", "warp._src.fem.space.topology")
+_register_module_source("warp.fem.space.trimesh_function_space", "warp._src.fem.space.trimesh_function_space")
+_register_module_source("warp.fem.types", "warp._src.fem.types")
+_register_module_source("warp.fem.utils", "warp._src.fem.utils")
+# fmt: on
+
 # category: Type Annotations
 
 from warp._src.types import Int as Int
 from warp._src.types import Float as Float
 from warp._src.types import Scalar as Scalar
 from warp._src.context import DeviceLike as DeviceLike
+from warp._src.types import ref as ref
 
 
 # category: Data Types > Scalars
@@ -36,7 +119,9 @@ from warp._src.types import int32 as int32
 from warp._src.types import uint32 as uint32
 from warp._src.types import int64 as int64
 from warp._src.types import uint64 as uint64
+from warp._src.types import handle as handle
 from warp._src.types import float16 as float16
+from warp._src.types import bfloat16 as bfloat16
 from warp._src.types import float32 as float32
 from warp._src.types import float64 as float64
 
@@ -144,6 +229,7 @@ from warp._src.types import array4d as array4d
 from warp._src.types import fixedarray as fixedarray
 
 from warp._src.types import tile as tile
+from warp._src.types import tile_stack as tile_stack
 
 from warp._src.types import from_ptr as from_ptr
 
@@ -177,8 +263,6 @@ from warp._src.types import Volume as Volume
 from warp._src.types import BvhQuery as BvhQuery
 from warp._src.types import BvhQueryTiled as BvhQueryTiled
 from warp._src.types import HashGridQuery as HashGridQuery
-from warp._src.types import HashGridQueryD as HashGridQueryD
-from warp._src.types import HashGridQueryH as HashGridQueryH
 from warp._src.types import MeshQueryAABB as MeshQueryAABB
 from warp._src.types import MeshQueryAABBTiled as MeshQueryAABBTiled
 from warp._src.types import MeshQueryPoint as MeshQueryPoint
@@ -229,6 +313,7 @@ from warp._src.context import kernel as kernel
 from warp._src.context import struct as struct
 from warp._src.context import overload as overload
 from warp._src.types import constant as constant
+from warp._src.types import address_of as address_of
 from warp._src.utils import map as map
 from warp._src.builtins import static as static
 
@@ -272,6 +357,7 @@ from warp._src.context import unmap_cuda_device as unmap_cuda_device
 
 from warp._src.context import get_device as get_device
 from warp._src.context import set_device as set_device
+from warp._src.context import can_access as can_access
 
 from warp._src.context import synchronize_device as synchronize_device
 
@@ -316,6 +402,7 @@ from warp._src.utils import ScopedMempool as ScopedMempool
 from warp._src.utils import ScopedMempoolAccess as ScopedMempoolAccess
 from warp._src.utils import ScopedPeerAccess as ScopedPeerAccess
 
+from warp._src.context import get_cuda_max_cluster_dim as get_cuda_max_cluster_dim
 from warp._src.context import is_mempool_supported as is_mempool_supported
 from warp._src.context import is_mempool_enabled as is_mempool_enabled
 from warp._src.context import set_mempool_enabled as set_mempool_enabled
@@ -333,16 +420,28 @@ from warp._src.context import is_peer_access_supported as is_peer_access_support
 from warp._src.context import is_peer_access_enabled as is_peer_access_enabled
 from warp._src.context import set_peer_access_enabled as set_peer_access_enabled
 
+from warp._src.context import MemoryKind as MemoryKind
+from warp._src.context import Allocator as Allocator
+from warp._src.context import CudaManagedAllocator as CudaManagedAllocator
+from warp._src.context import get_device_allocator as get_device_allocator
+from warp._src.context import set_cuda_allocator as set_cuda_allocator
+from warp._src.context import set_device_allocator as set_device_allocator
+from warp._src.utils import ScopedAllocator as ScopedAllocator
 
-# category: CUDA Graph Management
 
+# category: Graph Management
+
+from warp._src.context import CaptureMode as CaptureMode
 from warp._src.utils import ScopedCapture as ScopedCapture
 
 from warp._src.context import is_conditional_graph_supported as is_conditional_graph_supported
 
+from warp._src.context import Graph as Graph
 from warp._src.context import capture_begin as capture_begin
 from warp._src.context import capture_end as capture_end
 from warp._src.context import capture_launch as capture_launch
+from warp._src.context import capture_save as capture_save
+from warp._src.context import capture_load as capture_load
 from warp._src.context import capture_if as capture_if
 from warp._src.context import capture_while as capture_while
 from warp._src.context import capture_debug_dot_print as capture_debug_dot_print
@@ -364,6 +463,10 @@ from warp._src.utils import timing_end as timing_end
 from warp._src.utils import timing_print as timing_print
 
 
+from warp._src.utils import ScopedMemoryTracker as ScopedMemoryTracker
+from warp._src.context import print_memory_report as print_memory_report
+
+
 # category: Profiling > Timing Flags
 
 from warp._src.utils import TIMING_KERNEL as TIMING_KERNEL
@@ -372,6 +475,29 @@ from warp._src.utils import TIMING_MEMCPY as TIMING_MEMCPY
 from warp._src.utils import TIMING_MEMSET as TIMING_MEMSET
 from warp._src.utils import TIMING_GRAPH as TIMING_GRAPH
 from warp._src.utils import TIMING_ALL as TIMING_ALL
+
+
+# category: Profiling > CUDA Profiler Control
+
+from warp._src.context import cuda_profiler_start as cuda_profiler_start
+from warp._src.context import cuda_profiler_stop as cuda_profiler_stop
+from warp._src.utils import ScopedCudaProfiler as ScopedCudaProfiler
+
+
+# category: Logging
+
+from warp._src.logger import LOG_DEBUG as LOG_DEBUG
+from warp._src.logger import LOG_INFO as LOG_INFO
+from warp._src.logger import LOG_WARNING as LOG_WARNING
+from warp._src.logger import LOG_ERROR as LOG_ERROR
+
+from warp._src.logger import Logger as Logger
+
+from warp._src.logger import set_logger as set_logger
+from warp._src.logger import get_logger as get_logger
+
+from warp._src.utils import ScopedLogger as ScopedLogger
+from warp._src.utils import ScopedLogLevel as ScopedLogLevel
 
 
 # category: NumPy Interop
@@ -396,6 +522,11 @@ from warp._src.jax import dtype_from_jax as dtype_from_jax
 from warp._src.jax import dtype_to_jax as dtype_to_jax
 from warp._src.jax import device_from_jax as device_from_jax
 from warp._src.jax import device_to_jax as device_to_jax
+from warp._src.jax.ffi import JaxCallableGraphMode as JaxCallableGraphMode
+from warp._src.jax.ffi import JaxModulePreloadMode as JaxModulePreloadMode
+from warp._src.jax.ffi import clear_jax_callable_graph_cache as clear_jax_callable_graph_cache
+from warp._src.jax.ffi import jax_callable as jax_callable
+from warp._src.jax.ffi import jax_kernel as jax_kernel
 
 
 # category: PyTorch Interop
@@ -451,6 +582,11 @@ from . import types as types
 from . import utils as utils
 
 
+# category: Configuration Modes
+
+from warp.config import DeterministicMode as DeterministicMode
+
+
 # category: Misc
 
 from warp._src.math import *
@@ -458,74 +594,24 @@ from warp._src.marching_cubes import MarchingCubes as MarchingCubes
 from warp._src.context import RegisteredGLBuffer as RegisteredGLBuffer
 
 
-__version__ = config.version
-
-
-# TODO: Remove after cleaning up the public API.
-
-from warp._src import types as _types
-
-
 def __getattr__(name):
-    from warp._src.utils import get_deprecated_api  # noqa: PLC0415
+    if name == "HashGridQueryH":
+        dtype = float16
+    elif name == "HashGridQueryD":
+        dtype = float64
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-    if name == "mat":
-        return get_deprecated_api(_types, "warp", "matrix", old_attr_path="warp.mat")
-    elif name == "vec":
-        return get_deprecated_api(_types, "warp", "vector", old_attr_path="warp.vec")
+    from warp._src.logger import log_warning  # noqa: PLC0415
+    from warp._src.types import hash_grid_query_type  # noqa: PLC0415
 
-    # Lazy-import deprecated submodule namespaces (e.g., warp.torch -> warp._src.torch).
-    #
-    # A plain `return importlib.import_module(f".{name}", __package__)` isn't safe
-    # here because these deprecated wrapper modules call `warn_deprecated_namespace()`
-    # at module load time. That warning can be triggered by external introspection
-    # tools -- most notably CPython's pickle, whose `whichmodule()` iterates through
-    # every module in `sys.modules` calling `getattr(module, name)` to locate globals.
-    # When pickle probes `getattr(warp, "torch")`, this `__getattr__` fires, the
-    # submodule is imported, and its module-level deprecation warning is emitted.
-    # Depending on the warning configuration this can crash the caller (e.g.,
-    # PyTorch's inductor FX graph cache pickler, whose C implementation only catches
-    # `AttributeError` from `getattr` -- any other exception propagates and aborts
-    # compilation).
-    #
-    # To avoid this, we suppress `warn_deprecated_namespace()` when *we* are the ones
-    # triggering the import (via the `_importing_deprecated_namespace` flag). Explicit
-    # `import warp.torch` by user code bypasses `__getattr__` entirely, so the
-    # module-level warning still fires in that case. Per-symbol deprecation warnings
-    # (handled by each submodule's own `__getattr__` + `get_deprecated_api`) are
-    # unaffected.
+    log_warning(
+        f"warp.{name} is deprecated and will be removed in a future release. "
+        "Use warp.HashGridQuery in public type references; query objects are returned by warp.hash_grid_query().",
+        category=DeprecationWarning,
+        stacklevel=2,
+    )
+    return hash_grid_query_type(dtype)
 
-    if name in (
-        "build_dll",
-        "build",
-        "builtins",
-        "codegen",
-        "constants",
-        "context",
-        "dlpack",
-        "fabric",
-        "jax",
-        "marching_cubes",
-        "math",
-        "paddle",
-        "tape",
-        "torch",
-        "types",
-        "utils",
-    ):
-        import importlib  # noqa: PLC0415
-        import sys  # noqa: PLC0415
 
-        full_name = f"{__package__}.{name}"
-        if full_name in sys.modules:
-            return sys.modules[full_name]
-
-        from warp._src import utils as _warp_utils  # noqa: PLC0415
-
-        _warp_utils._importing_deprecated_namespace = True
-        try:
-            return importlib.import_module(f".{name}", __package__)
-        finally:
-            _warp_utils._importing_deprecated_namespace = False
-
-    raise AttributeError(f"module 'warp' has no attribute '{name}'")
+__version__ = config.version

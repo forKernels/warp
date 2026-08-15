@@ -7,10 +7,13 @@ This file is intended to define functions that return TestSuite objects, which
 can be used in parallel or serial unit tests (with optional code coverage)
 """
 
+# This module is a lazy suite manifest: importing it should not import and
+# register every Warp test module. Suite factories import only the selected
+# test modules after callers have configured modes and, for serial runs,
+# cleared Warp caches. Keep this exception local to this file.
 # ruff: noqa: PLC0415
 
 import os
-import sys
 import unittest
 
 START_DIRECTORY = os.path.realpath(os.path.dirname(__file__))
@@ -50,10 +53,14 @@ def _iter_class_suites(test_suite):
 
 def compare_unittest_suites(
     test_loader: unittest.TestLoader, test_suite_name: str, reference_suite: unittest.TestSuite
-) -> None:
-    """Prints the tests in `test_suite` that are not in `reference_suite`."""
+) -> unittest.TestSuite:
+    """Print the test classes in ``reference_suite`` that the named suite omits.
 
-    test_suite_fn = getattr(sys.modules[__name__], test_suite_name + "_suite")
+    Returns:
+        The test suite built for ``test_suite_name``.
+    """
+
+    test_suite_fn = SUITE_FACTORIES[test_suite_name]
 
     test_suite = test_suite_fn(test_loader)
 
@@ -85,8 +92,14 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
 
     Intended to be modified to create additional test suites
     """
+    # Keep suite member imports lazy. The serial runner clears Warp caches
+    # before building this suite, and importing all test modules here registers
+    # their kernels only after that point.
+    from warp.tests.cuda.test_array_fill_capture import TestArrayFillCapture
     from warp.tests.cuda.test_async import TestAsync
+    from warp.tests.cuda.test_capture_mode import TestCaptureMode
     from warp.tests.cuda.test_clang_cuda import TestClangCUDA
+    from warp.tests.cuda.test_cluster_dim import TestClusterDim
     from warp.tests.cuda.test_cuda_arch_suffix import TestCudaArchSuffix
     from warp.tests.cuda.test_mempool import TestMempool
     from warp.tests.cuda.test_multigpu import TestMultiGPU
@@ -95,6 +108,21 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
     from warp.tests.cuda.test_pinned import TestPinned
     from warp.tests.cuda.test_streams import TestStreams
     from warp.tests.cuda.test_texture import TestTexture
+    from warp.tests.cuda.test_unified_memory import TestUnifiedMemory
+    from warp.tests.deterministic.test_deterministic_backward import TestDeterministicBackward
+    from warp.tests.deterministic.test_deterministic_counter import TestDeterministicCounter
+    from warp.tests.deterministic.test_deterministic_graph_capture import TestDeterministicGraph
+    from warp.tests.deterministic.test_deterministic_options import TestDeterministicOptions
+    from warp.tests.deterministic.test_deterministic_scatter import TestDeterministicScatter
+    from warp.tests.fem.test_fem_examples import TestFemDiffusionExamples, TestFemExamples
+    from warp.tests.fem.test_fem_field import TestFemField
+    from warp.tests.fem.test_fem_fp64 import TestFemFp64
+    from warp.tests.fem.test_fem_geometry import TestFemGeometry
+    from warp.tests.fem.test_fem_integrate import TestFemIntegrate
+    from warp.tests.fem.test_fem_linalg import TestFemLinalg
+    from warp.tests.fem.test_fem_multi_env import TestFemMultiEnv
+    from warp.tests.fem.test_fem_quadrature import TestFemQuadrature
+    from warp.tests.fem.test_fem_shape import TestFemShape
     from warp.tests.geometry.test_bvh import TestBvh
     from warp.tests.geometry.test_hash_grid import TestHashGrid
     from warp.tests.geometry.test_marching_cubes import TestMarchingCubes
@@ -115,41 +143,60 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
     from warp.tests.matrix.test_mat_linalg import TestMatLinalg
     from warp.tests.matrix.test_mat_lite import TestMatLite
     from warp.tests.test_adam import TestAdam
+    from warp.tests.test_allocation_tracker import TestAllocTracker
+    from warp.tests.test_allocator import (
+        TestAllocatorProtocol,
+        TestCustomAllocator,
+        TestRmmAllocator,
+        TestTorchAllocator,
+    )
+    from warp.tests.test_apic import TestApic
+    from warp.tests.test_apic_mesh import TestApicMesh
+    from warp.tests.test_apic_utility_algorithms import TestApicSegmentedSort, TestApicUtilityAlgorithms
     from warp.tests.test_arithmetic import TestArithmetic
     from warp.tests.test_array import TestArray
     from warp.tests.test_array_reduce import TestArrayReduce
     from warp.tests.test_atomic import TestAtomic
     from warp.tests.test_atomic_bitwise import TestAtomicBitwise
     from warp.tests.test_atomic_cas import TestAtomicCAS
+    from warp.tests.test_bf16 import TestBf16, TestBf16MlDtypes
     from warp.tests.test_block_dim_dispatch import TestBlockDimDispatch
     from warp.tests.test_bool import TestBool
     from warp.tests.test_builtins_resolution import TestBuiltinsResolution
     from warp.tests.test_closest_point_edge_edge import TestClosestPointEdgeEdgeMethods
     from warp.tests.test_codegen import TestCodeGen
     from warp.tests.test_codegen_instancing import TestCodeGenInstancing
+    from warp.tests.test_compilation import TestCompilation
     from warp.tests.test_compile_consts import TestConstants
+    from warp.tests.test_composite_component_adjoint import TestCompositeComponentAdjoint
     from warp.tests.test_conditional import TestConditional
     from warp.tests.test_constant_precision import TestConstantPrecision
     from warp.tests.test_context import TestContext
     from warp.tests.test_copy import TestCopy
+    from warp.tests.test_cpu_precompiled_headers import TestCpuPrecompiledHeaders
     from warp.tests.test_ctypes import TestCTypes
+    from warp.tests.test_cuda_profiler import TestCudaProfiler
     from warp.tests.test_dense import TestDense
     from warp.tests.test_devices import TestDevices
     from warp.tests.test_diagnostics import TestDiagnostics
+    from warp.tests.test_enum import TestEnum
     from warp.tests.test_examples import (
         TestCoreExamples,
         TestOptimExamples,
     )
     from warp.tests.test_fabricarray import TestFabricArray
+    from warp.tests.test_factory_style_array_annotations import TestFactoryStyleArrayAnnotations
     from warp.tests.test_fast_math import TestFastMath
-    from warp.tests.test_fem import TestFem, TestFemShapeFunctions, TestFemUtilities
+    from warp.tests.test_fixedarray import TestFixedArray
     from warp.tests.test_fp16 import TestFp16
     from warp.tests.test_func import TestFunc
+    from warp.tests.test_func_parameter_targets import TestFuncParameterTargets
     from warp.tests.test_future_annotations import TestFutureAnnotations
     from warp.tests.test_generics import TestGenerics
     from warp.tests.test_grad import TestGrad
     from warp.tests.test_grad_customs import TestGradCustoms
     from warp.tests.test_grad_debug import TestGradDebug
+    from warp.tests.test_graph import TestGraph
     from warp.tests.test_import import TestImport
     from warp.tests.test_indexedarray import TestIndexedArray
     from warp.tests.test_intersect import TestIntersect
@@ -159,11 +206,15 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
     from warp.tests.test_launch import TestLaunch
     from warp.tests.test_lerp import TestLerp
     from warp.tests.test_linear_solvers import TestLinearSolvers
+    from warp.tests.test_logger import TestLogger
     from warp.tests.test_lvalue import TestLValue
     from warp.tests.test_math import TestMath
     from warp.tests.test_module_contamination import TestModuleContamination
     from warp.tests.test_module_hashing import TestModuleHashing
-    from warp.tests.test_module_parallel_load import TestModuleParallelLoad
+    from warp.tests.test_module_parallel_load import (
+        TestModuleParallelLoad,
+        TestParallelLoadSharedHelper,
+    )
     from warp.tests.test_modules_lite import TestModuleLite
     from warp.tests.test_noise import TestNoise
     from warp.tests.test_operators import TestOperators
@@ -172,9 +223,11 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
     from warp.tests.test_print import TestPrint
     from warp.tests.test_quat import TestQuat
     from warp.tests.test_rand import TestRand
+    from warp.tests.test_ref import TestRef
     from warp.tests.test_reload import TestReload
     from warp.tests.test_rounding import TestRounding
     from warp.tests.test_runlength_encode import TestRunlengthEncode
+    from warp.tests.test_sanitize import TestSanitize
     from warp.tests.test_scalar_ops import TestScalarOps
     from warp.tests.test_sgd import TestSGD
     from warp.tests.test_smoothstep import TestSmoothstep
@@ -186,6 +239,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
     from warp.tests.test_struct import TestStruct
     from warp.tests.test_subscript_types import TestSubscriptTypes
     from warp.tests.test_tape import TestTape
+    from warp.tests.test_template_launch_bounds import TestTemplateLaunchBounds
     from warp.tests.test_transient_module import TestTransientModule
     from warp.tests.test_triangle_closest_point import TestTriangleClosestPoint
     from warp.tests.test_types import TestTypes
@@ -200,59 +254,110 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
     from warp.tests.tile.test_tile import TestTile
     from warp.tests.tile.test_tile_atomic_bitwise import TestTileAtomicBitwise
     from warp.tests.tile.test_tile_cholesky import TestTileCholesky
+    from warp.tests.tile.test_tile_cholesky_no_mathdx import TestTileCholeskyNoMathDx
+    from warp.tests.tile.test_tile_empty import TestTileEmpty
     from warp.tests.tile.test_tile_fft import TestTileFFT
+    from warp.tests.tile.test_tile_fft_no_mathdx import TestTileFFTNoMathDx
     from warp.tests.tile.test_tile_func_arg import TestTileFuncArg
+    from warp.tests.tile.test_tile_fused_ops import TestTileFusedOps
+    from warp.tests.tile.test_tile_large_offsets import TestTileLargeOffsets
     from warp.tests.tile.test_tile_load import TestTileLoad
+    from warp.tests.tile.test_tile_load_assign import TestTileLoadAssign
+    from warp.tests.tile.test_tile_load_extract import TestTileLoadExtract
+    from warp.tests.tile.test_tile_load_indexed import TestTileLoadIndexed
+    from warp.tests.tile.test_tile_load_vectorized import TestTileLoadVectorized
     from warp.tests.tile.test_tile_mathdx import TestTileMathDx
     from warp.tests.tile.test_tile_matmul import TestTileMatmul
-    from warp.tests.tile.test_tile_matmul_no_mathdx import TestTileMatmulNoMathdx
+    from warp.tests.tile.test_tile_matmul_no_mathdx import TestTileMatmulNoMathDx
+    from warp.tests.tile.test_tile_matmul_strides import TestTileMatmulStrides
+    from warp.tests.tile.test_tile_oob import TestTileOOB
     from warp.tests.tile.test_tile_reduce import TestTileReduce
-    from warp.tests.tile.test_tile_shared_memory import TestTileSharedMemory
+    from warp.tests.tile.test_tile_shared_memory import (
+        TestTileSharedMemory,
+        TestTileSharedMemoryMessages,
+    )
+    from warp.tests.tile.test_tile_solve import TestTileSolve
+    from warp.tests.tile.test_tile_solve_no_mathdx import TestTileSolveNoMathDx
     from warp.tests.tile.test_tile_sort import TestTileSort
+    from warp.tests.tile.test_tile_stack import TestTileStack
+    from warp.tests.tile.test_tile_struct import TestTileStruct
     from warp.tests.tile.test_tile_view import TestTileView
 
     test_classes = [
         TestAdam,
+        TestAllocTracker,
+        TestAllocatorProtocol,
+        TestApic,
+        TestApicMesh,
+        TestApicSegmentedSort,
+        TestApicUtilityAlgorithms,
         TestArithmetic,
         TestArray,
+        TestArrayFillCapture,
         TestArrayReduce,
         TestAsync,
         TestAtomic,
         TestAtomicBitwise,
         TestAtomicCAS,
+        TestBf16,
+        TestBf16MlDtypes,
         TestBlockDimDispatch,
         TestBool,
         TestBuiltinsResolution,
         TestBvh,
+        TestCaptureMode,
         TestClangCUDA,
         TestClosestPointEdgeEdgeMethods,
+        TestClusterDim,
         TestCodeGen,
         TestCodeGenInstancing,
-        TestConditional,
+        TestCompilation,
+        TestCompositeComponentAdjoint,
         TestConstants,
+        TestConditional,
         TestConstantPrecision,
         TestContext,
         TestCopy,
+        TestCpuPrecompiledHeaders,
         TestCTypes,
         TestCudaArchSuffix,
+        TestCudaProfiler,
+        TestCustomAllocator,
         TestDense,
+        TestDeterministicBackward,
+        TestDeterministicCounter,
+        TestDeterministicGraph,
+        TestDeterministicOptions,
+        TestDeterministicScatter,
         TestDevices,
         TestDiagnostics,
         TestDLPack,
+        TestEnum,
         TestCoreExamples,
         TestOptimExamples,
+        TestFactoryStyleArrayAnnotations,
         TestFabricArray,
         TestFastMath,
-        TestFem,
-        TestFemShapeFunctions,
-        TestFemUtilities,
+        TestFemDiffusionExamples,
+        TestFemExamples,
+        TestFemField,
+        TestFemFp64,
+        TestFemGeometry,
+        TestFemIntegrate,
+        TestFemLinalg,
+        TestFemMultiEnv,
+        TestFemQuadrature,
+        TestFemShape,
+        TestFixedArray,
         TestFp16,
         TestFunc,
+        TestFuncParameterTargets,
         TestFutureAnnotations,
         TestGenerics,
         TestGrad,
         TestGradCustoms,
         TestGradDebug,
+        TestGraph,
         TestHashGrid,
         TestImport,
         TestIndexedArray,
@@ -264,6 +369,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
         TestLaunch,
         TestLerp,
         TestLinearSolvers,
+        TestLogger,
         TestLValue,
         TestMarchingCubes,
         TestMat,
@@ -289,14 +395,18 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
         TestOperators,
         TestOptions,
         TestOverwrite,
+        TestParallelLoadSharedHelper,
         TestPeer,
         TestPinned,
         TestPrint,
         TestQuat,
         TestRand,
+        TestRef,
         TestReload,
+        TestRmmAllocator,
         TestRounding,
         TestRunlengthEncode,
+        TestSanitize,
         TestScalarOps,
         TestSGD,
         TestSmoothstep,
@@ -309,25 +419,44 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
         TestStruct,
         TestSubscriptTypes,
         TestTape,
+        TestTemplateLaunchBounds,
         TestTexture,
         TestTile,
         TestTileAtomicBitwise,
         TestTileCholesky,
+        TestTileCholeskyNoMathDx,
+        TestTileEmpty,
         TestTileFFT,
+        TestTileFFTNoMathDx,
         TestTileFuncArg,
+        TestTileFusedOps,
+        TestTileLargeOffsets,
         TestTileLoad,
+        TestTileLoadAssign,
+        TestTileLoadExtract,
+        TestTileLoadIndexed,
+        TestTileLoadVectorized,
         TestTileMathDx,
         TestTileMatmul,
-        TestTileMatmulNoMathdx,
+        TestTileMatmulNoMathDx,
+        TestTileMatmulStrides,
+        TestTileOOB,
         TestTileReduce,
         TestTileSharedMemory,
+        TestTileSharedMemoryMessages,
+        TestTileSolve,
+        TestTileSolveNoMathDx,
         TestTileSort,
+        TestTileStack,
+        TestTileStruct,
         TestTileView,
         TestTorch,
+        TestTorchAllocator,
         TestTransientModule,
         TestTriangleClosestPoint,
         TestTypes,
         TestUniqueModule,
+        TestUnifiedMemory,
         TestUtils,
         TestVec,
         TestVecConstructors,
@@ -366,6 +495,8 @@ def debug_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader):
         - tile.test_tile_matmul_no_mathdx: nvJitLink NVVM_ERROR_COMPILATION
         - test_verify_fp: deliberately triggers assertions which fire in debug
     """
+    # Keep imports lazy so importing this helper does not register unrelated
+    # test kernels before a focused debug suite is selected.
     from warp.tests.geometry.test_bvh import TestBvh
     from warp.tests.geometry.test_mesh import TestMesh
     from warp.tests.matrix.test_mat_linalg import TestMatLinalg
@@ -375,11 +506,14 @@ def debug_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader):
     from warp.tests.test_codegen import TestCodeGen
     from warp.tests.test_codegen_instancing import TestCodeGenInstancing
     from warp.tests.test_compile_consts import TestConstants
+    from warp.tests.test_composite_component_adjoint import TestCompositeComponentAdjoint
     from warp.tests.test_conditional import TestConditional
     from warp.tests.test_constant_precision import TestConstantPrecision
+    from warp.tests.test_enum import TestEnum
     from warp.tests.test_fast_math import TestFastMath
     from warp.tests.test_fp16 import TestFp16
     from warp.tests.test_func import TestFunc
+    from warp.tests.test_func_parameter_targets import TestFuncParameterTargets
     from warp.tests.test_generics import TestGenerics
     from warp.tests.test_grad import TestGrad
     from warp.tests.test_grad_customs import TestGradCustoms
@@ -399,6 +533,8 @@ def debug_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader):
     from warp.tests.test_types import TestTypes
     from warp.tests.tile.test_tile_atomic_bitwise import TestTileAtomicBitwise
     from warp.tests.tile.test_tile_fft import TestTileFFT
+    from warp.tests.tile.test_tile_fft_no_mathdx import TestTileFFTNoMathDx
+    from warp.tests.tile.test_tile_oob import TestTileOOB
     from warp.tests.tile.test_tile_reduce import TestTileReduce
     from warp.tests.tile.test_tile_sort import TestTileSort
     from warp.tests.tile.test_tile_view import TestTileView
@@ -408,11 +544,14 @@ def debug_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader):
         TestBuiltinsResolution,
         TestCodeGen,
         TestCodeGenInstancing,
+        TestCompositeComponentAdjoint,
         TestConditional,
         TestConstants,
         TestConstantPrecision,
+        TestEnum,
         TestFastMath,
         TestFunc,
+        TestFuncParameterTargets,
         TestGenerics,
         TestMath,
         TestModuleHashing,
@@ -435,6 +574,8 @@ def debug_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader):
         # Tile (debug-safe)
         TestTileAtomicBitwise,
         TestTileFFT,
+        TestTileFFTNoMathDx,
+        TestTileOOB,
         TestTileReduce,
         TestTileSort,
         TestTileView,
@@ -450,3 +591,15 @@ def debug_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader):
     ]
 
     return _create_suite_from_test_classes(test_loader, test_classes)
+
+
+# Registry of named test-suite factories keyed by the ``--suite`` value that
+# selects them. This is the single source of truth for the runner's suite
+# choices: ``unittest_parallel`` derives its accepted ``--suite`` values from
+# these keys, so a choice cannot be offered without a factory behind it. The
+# "autodetect" special mode is intentionally absent; it discovers tests
+# dynamically from a file pattern rather than resolving a fixed factory here.
+SUITE_FACTORIES = {
+    "default": default_suite,
+    "debug": debug_suite,
+}

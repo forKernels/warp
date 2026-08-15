@@ -10,7 +10,7 @@ from warp.tests.unittest_utils import *
 
 
 @wp.kernel
-def bvh_query_aabb(bvh_id: wp.uint64, lower: wp.vec3, upper: wp.vec3, bounds_intersected: wp.array(dtype=int)):
+def bvh_query_aabb(bvh_id: wp.uint64, lower: wp.vec3, upper: wp.vec3, bounds_intersected: wp.array[int]):
     query = wp.bvh_query_aabb(bvh_id, lower, upper)
     bounds_nr = int(0)
 
@@ -19,7 +19,7 @@ def bvh_query_aabb(bvh_id: wp.uint64, lower: wp.vec3, upper: wp.vec3, bounds_int
 
 
 @wp.kernel
-def bvh_query_ray(bvh_id: wp.uint64, start: wp.vec3, dir: wp.vec3, bounds_intersected: wp.array(dtype=int)):
+def bvh_query_ray(bvh_id: wp.uint64, start: wp.vec3, dir: wp.vec3, bounds_intersected: wp.array[int]):
     query = wp.bvh_query_ray(bvh_id, start, dir)
     bounds_nr = int(0)
 
@@ -63,7 +63,7 @@ def intersect_ray_aabb(start, rcp_dir, lower, upper):
         return 0
 
 
-def test_bvh(test, type, device, leaf_size):
+def test_bvh(test, type, device, leaf_size, constructor=None):
     rng = np.random.default_rng(123)
 
     num_bounds = 100
@@ -73,7 +73,7 @@ def test_bvh(test, type, device, leaf_size):
     device_lowers = wp.array(lowers, dtype=wp.vec3, device=device)
     device_uppers = wp.array(uppers, dtype=wp.vec3, device=device)
 
-    bvh = wp.Bvh(device_lowers, device_uppers, leaf_size=leaf_size)
+    bvh = wp.Bvh(device_lowers, device_uppers, constructor=constructor, leaf_size=leaf_size)
 
     bounds_intersected = wp.zeros(shape=(num_bounds), dtype=int, device=device)
 
@@ -129,6 +129,15 @@ def test_bvh_query_ray(test, device):
         test_bvh(test, "ray", device, leaf_size)
 
 
+def test_bvh_cubql_constructor(test, device):
+    if not wp.is_cubql_available():
+        test.skipTest("cuBQL is not available")
+
+    for leaf_size in [1, 2, 4]:
+        test_bvh(test, "AABB", device, leaf_size, constructor="cubql")
+        test_bvh(test, "ray", device, leaf_size, constructor="cubql")
+
+
 def test_bvh_ray_query_inside_and_outside_bounds(test, device):
     """Regression test for issue #288: BVH ray queries should detect intersections
     regardless of whether the ray origin is inside or outside the bounding volumes.
@@ -158,6 +167,97 @@ def test_bvh_ray_query_inside_and_outside_bounds(test, device):
         test.assertEqual(device_intersected.sum(), 1)
 
 
+def test_bvh_refit_root_leaves(test, device):
+    """Refit CUDA BVHs whose root is represented as a leaf.
+
+    Single-node trees store the root leaf without a parent. LBVH can also pack
+    the root into a leaf when ``leaf_size`` covers all primitives. The old and
+    new AABBs occupy disjoint x-ranges, so the old query should miss after
+    refit and the new query should hit the updated bounds.
+    """
+    old_single_lower = wp.vec3(0.0, 0.0, 0.0)
+    old_single_upper = wp.vec3(1.0, 1.0, 1.0)
+    new_single_lower = wp.vec3(2.0, 0.0, 0.0)
+    new_single_upper = wp.vec3(3.0, 1.0, 1.0)
+
+    cases = [
+        (
+            f"single_leaf_{constructor}",
+            constructor,
+            1,
+            [old_single_lower],
+            [old_single_upper],
+            [new_single_lower],
+            [new_single_upper],
+            old_single_lower,
+            old_single_upper,
+            new_single_lower,
+            new_single_upper,
+            1,
+        )
+        for constructor in ("sah", "median", "lbvh")
+    ]
+    cases.append(
+        (
+            "packed_root_lbvh",
+            "lbvh",
+            2,
+            [wp.vec3(0.0, 0.0, 0.0), wp.vec3(2.0, 0.0, 0.0)],
+            [wp.vec3(1.0, 1.0, 1.0), wp.vec3(3.0, 1.0, 1.0)],
+            [wp.vec3(4.0, 0.0, 0.0), wp.vec3(6.0, 0.0, 0.0)],
+            [wp.vec3(5.0, 1.0, 1.0), wp.vec3(7.0, 1.0, 1.0)],
+            wp.vec3(0.0, 0.0, 0.0),
+            wp.vec3(3.0, 1.0, 1.0),
+            wp.vec3(4.0, 0.0, 0.0),
+            wp.vec3(7.0, 1.0, 1.0),
+            2,
+        )
+    )
+
+    for (
+        name,
+        constructor,
+        leaf_size,
+        old_lowers,
+        old_uppers,
+        new_lowers,
+        new_uppers,
+        old_query_lower,
+        old_query_upper,
+        new_query_lower,
+        new_query_upper,
+        expected_new_hits,
+    ) in cases:
+        with test.subTest(name=name):
+            lowers = wp.array(old_lowers, dtype=wp.vec3, device=device)
+            uppers = wp.array(old_uppers, dtype=wp.vec3, device=device)
+            bvh = wp.Bvh(lowers, uppers, constructor=constructor, leaf_size=leaf_size)
+
+            wp.copy(lowers, wp.array(new_lowers, dtype=wp.vec3, device=device))
+            wp.copy(uppers, wp.array(new_uppers, dtype=wp.vec3, device=device))
+            bvh.refit()
+
+            bounds_intersected = wp.zeros(shape=len(old_lowers), dtype=int, device=device)
+            wp.launch(
+                bvh_query_aabb,
+                dim=1,
+                inputs=[bvh.id, old_query_lower, old_query_upper, bounds_intersected],
+                device=device,
+            )
+            test.assertEqual(bounds_intersected.numpy().sum(), 0, f"Expected miss at old bounds ({name})")
+
+            bounds_intersected.zero_()
+            wp.launch(
+                bvh_query_aabb,
+                dim=1,
+                inputs=[bvh.id, new_query_lower, new_query_upper, bounds_intersected],
+                device=device,
+            )
+            test.assertEqual(
+                bounds_intersected.numpy().sum(), expected_new_hits, f"Expected hits at refit bounds ({name})"
+            )
+
+
 def get_random_aabbs(n, center, relative_shift, relative_size, rng):
     centers = rng.uniform(-0.5, 0.5, size=n * 3).reshape(n, 3) * relative_shift + center
     diffs = 0.5 * rng.random(n * 3).reshape(n, 3) * relative_size
@@ -170,11 +270,11 @@ def get_random_aabbs(n, center, relative_shift, relative_size, rng):
 
 @wp.kernel
 def compute_num_contact_with_checksums(
-    lowers: wp.array(dtype=wp.vec3),
-    uppers: wp.array(dtype=wp.vec3),
+    lowers: wp.array[wp.vec3],
+    uppers: wp.array[wp.vec3],
     bvh_id: wp.uint64,
-    counts: wp.array(dtype=int),
-    check_sums: wp.array(dtype=int),
+    counts: wp.array[int],
+    check_sums: wp.array[int],
 ):
     tid = wp.tid()
 
@@ -281,24 +381,18 @@ def tile_bvh_query_aabb_kernel(
     bvh_id: wp.uint64,
     lower: wp.vec3,
     upper: wp.vec3,
-    bounds_intersected: wp.array(dtype=int),
+    bounds_intersected: wp.array[int],
 ):
     query = wp.tile_bvh_query_aabb(bvh_id, lower, upper)
 
-    # Query returns a tile of indices, one per thread
-    result_tile = wp.tile_bvh_query_next(query)
-
-    # Continue querying while we have results
-    while wp.tile_max(result_tile)[0] >= 0:
-        # Each thread processes its result from the tile
+    while wp.tile_query_valid(query):
+        result_tile = wp.tile_bvh_query_next(query)
         result_idx = wp.untile(result_tile)
 
         # Mark bounds as intersected using atomic add (skip -1 which means no result)
         # This ensures we can verify that each bound is only reported once
         if result_idx >= 0:
             wp.atomic_add(bounds_intersected, result_idx, 1)
-
-        result_tile = wp.tile_bvh_query_next(query)
 
 
 @wp.kernel
@@ -306,24 +400,18 @@ def tile_bvh_query_ray_kernel(
     bvh_id: wp.uint64,
     start: wp.vec3,
     dir: wp.vec3,
-    bounds_intersected: wp.array(dtype=int),
+    bounds_intersected: wp.array[int],
 ):
     query = wp.tile_bvh_query_ray(bvh_id, start, dir)
 
-    # Query returns a tile of indices, one per thread
-    result_tile = wp.tile_bvh_query_next(query)
-
-    # Continue querying while we have results
-    while wp.tile_max(result_tile)[0] >= 0:
-        # Each thread processes its result from the tile
+    while wp.tile_query_valid(query):
+        result_tile = wp.tile_bvh_query_next(query)
         result_idx = wp.untile(result_tile)
 
         # Mark bounds as intersected using atomic add (skip -1 which means no result)
         # This ensures we can verify that each bound is only reported once
         if result_idx >= 0:
             wp.atomic_add(bounds_intersected, result_idx, 1)
-
-        result_tile = wp.tile_bvh_query_next(query)
 
 
 def test_tile_bvh_query(test, device):
@@ -399,6 +487,23 @@ def test_tile_bvh_query(test, device):
             "This indicates the parallel BVH query reported the same bound multiple times.",
         )
 
+    # Also test tile_query_valid-based loop
+    bounds_intersected_count = wp.zeros(shape=(num_bounds), dtype=int, device=device)
+    wp.launch_tiled(
+        kernel=tile_bvh_query_valid_aabb_kernel,
+        dim=1,
+        inputs=[bvh.id, query_lower, query_upper, bounds_intersected_count],
+        device=device,
+        block_dim=block_dim,
+    )
+    count_result = bounds_intersected_count.numpy()
+    for i in range(num_bounds):
+        test.assertEqual(
+            single_result[i],
+            count_result[i],
+            f"tile_query_valid mismatch at bound {i}: single={single_result[i]}, count={count_result[i]}",
+        )
+
 
 def test_tile_bvh_query_ray(test, device):
     """Test tile-based BVH ray query and compare with single-threaded version."""
@@ -464,6 +569,23 @@ def test_tile_bvh_query_ray(test, device):
             "This indicates the parallel BVH query reported the same bound multiple times.",
         )
 
+    # Also test tile_query_valid-based loop
+    bounds_intersected_count = wp.zeros(shape=(num_bounds), dtype=int, device=device)
+    wp.launch_tiled(
+        kernel=tile_bvh_query_valid_ray_kernel,
+        dim=1,
+        inputs=[bvh.id, query_start, query_dir, bounds_intersected_count],
+        device=device,
+        block_dim=block_dim,
+    )
+    count_result = bounds_intersected_count.numpy()
+    for i in range(num_bounds):
+        test.assertEqual(
+            single_result[i],
+            count_result[i],
+            f"tile_query_valid mismatch at bound {i}: single={single_result[i]}, count={count_result[i]}",
+        )
+
 
 # Tests for new bvh_query_*_tiled() API (primary naming convention)
 @wp.kernel
@@ -471,23 +593,17 @@ def bvh_query_aabb_tiled_kernel(
     bvh_id: wp.uint64,
     lower: wp.vec3,
     upper: wp.vec3,
-    bounds_intersected: wp.array(dtype=int),
+    bounds_intersected: wp.array[int],
 ):
     query = wp.bvh_query_aabb_tiled(bvh_id, lower, upper)
 
-    # Query returns a tile of indices, one per thread
-    result_tile = wp.bvh_query_next_tiled(query)
-
-    # Continue querying while we have results
-    while wp.tile_max(result_tile)[0] >= 0:
-        # Each thread processes its result from the tile
+    while wp.tile_query_valid(query):
+        result_tile = wp.bvh_query_next_tiled(query)
         result_idx = wp.untile(result_tile)
 
         # Mark bounds as intersected using atomic add (skip -1 which means no result)
         if result_idx >= 0:
             wp.atomic_add(bounds_intersected, result_idx, 1)
-
-        result_tile = wp.bvh_query_next_tiled(query)
 
 
 @wp.kernel
@@ -495,23 +611,17 @@ def bvh_query_ray_tiled_kernel(
     bvh_id: wp.uint64,
     start: wp.vec3,
     dir: wp.vec3,
-    bounds_intersected: wp.array(dtype=int),
+    bounds_intersected: wp.array[int],
 ):
     query = wp.bvh_query_ray_tiled(bvh_id, start, dir)
 
-    # Query returns a tile of indices, one per thread
-    result_tile = wp.bvh_query_next_tiled(query)
-
-    # Continue querying while we have results
-    while wp.tile_max(result_tile)[0] >= 0:
-        # Each thread processes its result from the tile
+    while wp.tile_query_valid(query):
+        result_tile = wp.bvh_query_next_tiled(query)
         result_idx = wp.untile(result_tile)
 
         # Mark bounds as intersected using atomic add (skip -1 which means no result)
         if result_idx >= 0:
             wp.atomic_add(bounds_intersected, result_idx, 1)
-
-        result_tile = wp.bvh_query_next_tiled(query)
 
 
 def test_bvh_query_aabb_tiled(test, device):
@@ -651,8 +761,43 @@ def test_bvh_query_ray_tiled(test, device):
         )
 
 
+@wp.kernel
+def tile_bvh_query_valid_aabb_kernel(
+    bvh_id: wp.uint64,
+    lower: wp.vec3,
+    upper: wp.vec3,
+    bounds_intersected: wp.array[int],
+):
+    query = wp.tile_bvh_query_aabb(bvh_id, lower, upper)
+
+    while wp.tile_query_valid(query):
+        result_tile = wp.tile_bvh_query_next(query)
+        result_idx = wp.untile(result_tile)
+
+        if result_idx >= 0:
+            wp.atomic_add(bounds_intersected, result_idx, 1)
+
+
+@wp.kernel
+def tile_bvh_query_valid_ray_kernel(
+    bvh_id: wp.uint64,
+    start: wp.vec3,
+    dir: wp.vec3,
+    bounds_intersected: wp.array[int],
+):
+    query = wp.tile_bvh_query_ray(bvh_id, start, dir)
+
+    while wp.tile_query_valid(query):
+        result_tile = wp.tile_bvh_query_next(query)
+        result_idx = wp.untile(result_tile)
+
+        if result_idx >= 0:
+            wp.atomic_add(bounds_intersected, result_idx, 1)
+
+
 devices = get_test_devices()
 cuda_devices = get_cuda_test_devices()
+cuda_devices_with_mempool = get_cuda_test_devices_with_mempool()
 
 
 class TestBvh(unittest.TestCase):
@@ -681,15 +826,25 @@ class TestBvh(unittest.TestCase):
         instance = wp.Bvh.__new__(wp.Bvh)
         instance.__del__()
 
+    def test_bvh_cubql_groups_error(self):
+        lowers = wp.array([wp.vec3(0.0, 0.0, 0.0)], dtype=wp.vec3, device="cpu")
+        uppers = wp.array([wp.vec3(1.0, 1.0, 1.0)], dtype=wp.vec3, device="cpu")
+        groups = wp.array([0], dtype=int, device="cpu")
+
+        with self.assertRaisesRegex(RuntimeError, "Grouped BVHs"):
+            wp.Bvh(lowers, uppers, constructor="cubql", groups=groups)
+
 
 add_function_test(TestBvh, "test_bvh_aabb", test_bvh_query_aabb, devices=devices)
 add_function_test(TestBvh, "test_bvh_ray", test_bvh_query_ray, devices=devices)
+add_function_test(TestBvh, "test_bvh_cubql_constructor", test_bvh_cubql_constructor, devices=devices)
 add_function_test(
     TestBvh,
     "test_bvh_ray_query_inside_and_outside_bounds",
     test_bvh_ray_query_inside_and_outside_bounds,
     devices=devices,
 )
+add_function_test(TestBvh, "test_bvh_refit_root_leaves", test_bvh_refit_root_leaves, devices=cuda_devices)
 add_function_test(TestBvh, "test_tile_bvh_query_aabb", test_tile_bvh_query, devices=cuda_devices)
 add_function_test(TestBvh, "test_tile_bvh_query_ray", test_tile_bvh_query_ray, devices=cuda_devices)
 
@@ -697,7 +852,7 @@ add_function_test(TestBvh, "test_tile_bvh_query_ray", test_tile_bvh_query_ray, d
 add_function_test(TestBvh, "test_bvh_query_aabb_tiled", test_bvh_query_aabb_tiled, devices=cuda_devices)
 add_function_test(TestBvh, "test_bvh_query_ray_tiled", test_bvh_query_ray_tiled, devices=cuda_devices)
 
-add_function_test(TestBvh, "test_capture_bvh_rebuild", test_capture_bvh_rebuild, devices=cuda_devices)
+add_function_test(TestBvh, "test_capture_bvh_rebuild", test_capture_bvh_rebuild, devices=cuda_devices_with_mempool)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

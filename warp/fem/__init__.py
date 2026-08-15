@@ -24,6 +24,9 @@ See Also:
 
 # isort: skip_file
 
+# The source-to-public Warp module declarations for `warp.fem` live in the
+# top-level `warp/__init__.py`, so they are in effect before these imports run.
+
 from warp._src.fem.geometry.adaptive_nanogrid import AdaptiveNanogrid as AdaptiveNanogrid
 from warp._src.fem.space.basis_space import BasisSpace as BasisSpace
 from warp._src.fem.domain import BoundarySides as BoundarySides
@@ -99,6 +102,7 @@ from warp._src.fem.operator import element_closest_point as element_closest_poin
 from warp._src.fem.operator import element_coordinates as element_coordinates
 from warp._src.fem.operator import element_index as element_index
 from warp._src.fem.operator import element_partition_index as element_partition_index
+from warp._src.fem.operator import environment_index as environment_index
 from warp._src.fem.operator import grad as grad
 from warp._src.fem.operator import grad_average as grad_average
 from warp._src.fem.operator import grad_jump as grad_jump
@@ -159,14 +163,3 @@ from . import linalg as linalg
 from . import polynomial as polynomial
 from . import space as space
 from . import utils as utils
-
-
-# TODO: Remove after cleaning up the public API.
-
-from warp._src import fem as _fem
-
-
-def __getattr__(name):
-    from warp._src.utils import get_deprecated_api  # noqa: PLC0415
-
-    return get_deprecated_api(_fem, "warp", name)

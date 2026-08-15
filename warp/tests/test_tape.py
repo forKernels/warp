@@ -10,7 +10,7 @@ from warp.tests.unittest_utils import *
 
 
 @wp.kernel
-def mul_constant(x: wp.array(dtype=float), y: wp.array(dtype=float)):
+def mul_constant(x: wp.array[float], y: wp.array[float]):
     tid = wp.tid()
 
     y[tid] = x[tid] * 2.0
@@ -18,19 +18,19 @@ def mul_constant(x: wp.array(dtype=float), y: wp.array(dtype=float)):
 
 @wp.struct
 class Multiplicands:
-    x: wp.array(dtype=float)
-    y: wp.array(dtype=float)
+    x: wp.array[float]
+    y: wp.array[float]
 
 
 @wp.kernel
-def mul_variable(mutiplicands: Multiplicands, z: wp.array(dtype=float)):
+def mul_variable(mutiplicands: Multiplicands, z: wp.array[float]):
     tid = wp.tid()
 
     z[tid] = mutiplicands.x[tid] * mutiplicands.y[tid]
 
 
 @wp.kernel
-def dot_product(x: wp.array(dtype=float), y: wp.array(dtype=float), z: wp.array(dtype=float)):
+def dot_product(x: wp.array[float], y: wp.array[float], z: wp.array[float]):
     tid = wp.tid()
 
     wp.atomic_add(z, 0, x[tid] * y[tid])
@@ -76,11 +76,8 @@ def test_tape_mul_variable(test, device):
 
         wp.launch(kernel=mul_variable, dim=dim, inputs=[multiplicands], outputs=[z], device=device)
 
-    # loss = wp.sum(x)
-    z.grad = wp.array(np.ones(dim), device=device, dtype=wp.float32)
-
-    # run backward
-    tape.backward()
+    # run backward with loss = wp.sum(z)
+    tape.backward(grads={z: wp.ones_like(z)})
 
     # grad_x=y, grad_y=x
     assert_np_equal(tape.gradients[multiplicands].x.numpy(), multiplicands.y.numpy())
@@ -89,7 +86,7 @@ def test_tape_mul_variable(test, device):
     # run backward again with different incoming gradient
     # should accumulate the same gradients again onto output
     # so gradients = 2.0*prev
-    tape.backward()
+    tape.backward(grads={z: wp.ones_like(z)})
 
     assert_np_equal(tape.gradients[multiplicands].x.numpy(), multiplicands.y.numpy() * 2.0)
     assert_np_equal(tape.gradients[multiplicands].y.numpy(), multiplicands.x.numpy() * 2.0)
@@ -122,7 +119,7 @@ def test_tape_dot_product(test, device):
 
 
 @wp.kernel
-def assign_chain_kernel(x: wp.array(dtype=float), y: wp.array(dtype=float), z: wp.array(dtype=float)):
+def assign_chain_kernel(x: wp.array[float], y: wp.array[float], z: wp.array[float]):
     tid = wp.tid()
     y[tid] = x[tid]
     z[tid] = y[tid]
@@ -147,7 +144,7 @@ def test_tape_zero_multiple_outputs(test, device):
 
 @wp.struct
 class NestedStruct:
-    arr: wp.array(dtype=float)
+    arr: wp.array[float]
 
 
 @wp.struct
@@ -156,7 +153,7 @@ class WrapperStruct:
 
 
 @wp.kernel
-def nested_loss_kernel(wrapper: WrapperStruct, loss: wp.array(dtype=float)):
+def nested_loss_kernel(wrapper: WrapperStruct, loss: wp.array[float]):
     i = wp.tid()
     wp.atomic_add(loss, 0, wrapper.nested.arr[i])
 
@@ -306,7 +303,424 @@ def test_tape_visualize_subscript(test, device):
     test.assertIn("array: dtype=", dot_code)
 
 
+@wp.kernel
+def sum_kernel(x: wp.array[float], total: wp.array[float]):
+    tid = wp.tid()
+    wp.atomic_add(total, 0, x[tid])
+
+
+@wp.kernel
+def sum_kernel_2d(x: wp.array2d[float], total: wp.array[float]):
+    i, j = wp.tid()
+    wp.atomic_add(total, 0, x[i, j])
+
+
+@wp.kernel
+def sum_kernel_vec(x: wp.array[wp.vec3], total: wp.array[float]):
+    tid = wp.tid()
+    v = x[tid]
+    wp.atomic_add(total, 0, v[0] + v[1] + v[2])
+
+
+@wp.struct
+class CopyAdjointStruct:
+    a: float
+    v: wp.vec3
+
+
+@wp.kernel
+def sum_kernel_struct(xs: wp.array[CopyAdjointStruct], total: wp.array[float]):
+    tid = wp.tid()
+    s = xs[tid]
+    wp.atomic_add(total, 0, s.a + s.v[0] + s.v[1] + s.v[2])
+
+
+def test_tape_copy_adjoint_accumulation(test, device):
+    """Verify the copy adjoint accumulates into the source gradient rather than overwriting it."""
+    n = 4
+
+    # the copy's source is also read by a later kernel
+    x = wp.array(np.arange(1.0, n + 1), dtype=float, requires_grad=True, device=device)
+    doubled = wp.zeros_like(x)
+    loss = wp.zeros(1, dtype=float, requires_grad=True, device=device)
+
+    tape = wp.Tape()
+    with tape:
+        cloned = wp.clone(x)
+        wp.launch(mul_constant, dim=n, inputs=[x, doubled], device=device)
+        wp.launch(sum_kernel, dim=n, inputs=[doubled], outputs=[loss], device=device)
+        wp.launch(sum_kernel, dim=n, inputs=[cloned], outputs=[loss], device=device)
+    tape.backward(loss)
+
+    # dL/dx = 2 (through the kernel) + 1 (through the clone)
+    assert_np_equal(x.grad.numpy(), np.full(n, 3.0))
+
+    # iterated clone-then-overwrite: the clone path is dead (its result is fully
+    # overwritten), so only the kernel path contributes
+    x = wp.array(np.arange(1.0, n + 1), dtype=float, requires_grad=True, device=device)
+    loss = wp.zeros(1, dtype=float, requires_grad=True, device=device)
+
+    tape = wp.Tape()
+    with tape:
+        q = x
+        for _ in range(3):
+            out = wp.clone(q)
+            wp.launch(mul_constant, dim=n, inputs=[q, out], device=device)
+            q = out
+        wp.launch(sum_kernel, dim=n, inputs=[q], outputs=[loss], device=device)
+    tape.backward(loss)
+
+    assert_np_equal(x.grad.numpy(), np.full(n, 8.0))
+
+    # array.assign() records the same copy adjoint
+    x = wp.array(np.arange(1.0, n + 1), dtype=float, requires_grad=True, device=device)
+    doubled = wp.zeros_like(x)
+    dst = wp.zeros_like(x)
+    loss = wp.zeros(1, dtype=float, requires_grad=True, device=device)
+
+    tape = wp.Tape()
+    with tape:
+        dst.assign(x)
+        wp.launch(mul_constant, dim=n, inputs=[x, doubled], device=device)
+        wp.launch(sum_kernel, dim=n, inputs=[doubled], outputs=[loss], device=device)
+        wp.launch(sum_kernel, dim=n, inputs=[dst], outputs=[loss], device=device)
+    tape.backward(loss)
+
+    assert_np_equal(x.grad.numpy(), np.full(n, 3.0))
+
+    # differently-spelled but equal dtypes take the accumulation path too
+    xv = wp.array(np.ones((n, 3), dtype=np.float32), dtype=wp.vec3, requires_grad=True, device=device)
+    dstv = wp.zeros(n, dtype=wp.types.vector(length=3, dtype=wp.float32), requires_grad=True, device=device)
+    loss = wp.zeros(1, dtype=float, requires_grad=True, device=device)
+
+    tape = wp.Tape()
+    with tape:
+        wp.copy(dstv, xv)
+        wp.launch(sum_kernel_vec, dim=n, inputs=[xv], outputs=[loss], device=device)
+        wp.launch(sum_kernel_vec, dim=n, inputs=[dstv], outputs=[loss], device=device)
+    tape.backward(loss)
+
+    # dL/dxv = 1 (direct read) + 1 (through the copy); an overwrite would yield 1
+    assert_np_equal(xv.grad.numpy(), np.full((n, 3), 2.0))
+
+
+def test_tape_copy_adjoint_consumption(test, device):
+    """Verify the copy adjoint consumes (zeroes) the destination gradient, enforcing final-write-wins for dead writes."""
+    n = 4
+
+    # a copy that overwrites a kernel-written array makes the kernel's write
+    # dead: its adjoint must be consumed (zeroed), matching kernel-adjoint
+    # final-write-wins semantics
+    x = wp.array(np.ones(n), dtype=float, requires_grad=True, device=device)
+    s = wp.array(np.full(n, 5.0), dtype=float, requires_grad=True, device=device)
+    y = wp.zeros_like(x)
+    loss = wp.zeros(1, dtype=float, requires_grad=True, device=device)
+
+    tape = wp.Tape()
+    with tape:
+        wp.launch(mul_constant, dim=n, inputs=[x], outputs=[y], device=device)  # dead write
+        wp.copy(y, s)  # final write
+        wp.launch(sum_kernel, dim=n, inputs=[y], outputs=[loss], device=device)
+    tape.backward(loss)
+
+    assert_np_equal(s.grad.numpy(), np.ones(n))
+    assert_np_equal(x.grad.numpy(), np.zeros(n))
+
+    # two copies into the same destination: only the final one propagates
+    a = wp.array(np.ones(n), dtype=float, requires_grad=True, device=device)
+    b = wp.array(np.full(n, 2.0), dtype=float, requires_grad=True, device=device)
+    dst = wp.zeros_like(a)
+    loss = wp.zeros(1, dtype=float, requires_grad=True, device=device)
+
+    tape = wp.Tape()
+    with tape:
+        wp.copy(dst, a)
+        wp.copy(dst, b)
+        wp.launch(sum_kernel, dim=n, inputs=[dst], outputs=[loss], device=device)
+    tape.backward(loss)
+
+    assert_np_equal(b.grad.numpy(), np.ones(n))
+    assert_np_equal(a.grad.numpy(), np.zeros(n))
+
+    # a partial-region copy consumes only the overwritten region's adjoint
+    x = wp.array(np.ones(n), dtype=float, requires_grad=True, device=device)
+    s2 = wp.array(np.full(2, 5.0), dtype=float, requires_grad=True, device=device)
+    y = wp.zeros_like(x)
+    loss = wp.zeros(1, dtype=float, requires_grad=True, device=device)
+
+    tape = wp.Tape()
+    with tape:
+        wp.launch(mul_constant, dim=n, inputs=[x], outputs=[y], device=device)
+        wp.copy(y, s2, dest_offset=1, src_offset=0, count=2)  # overwrites y[1:3]
+        wp.launch(sum_kernel, dim=n, inputs=[y], outputs=[loss], device=device)
+    tape.backward(loss)
+
+    assert_np_equal(s2.grad.numpy(), np.ones(2))
+    assert_np_equal(x.grad.numpy(), np.array([2.0, 0.0, 0.0, 2.0]))
+
+    # retain_grad on the destination skips the consumption zeroing, matching
+    # the documented kernel-adjoint behavior for retained gradients
+    x = wp.array(np.ones(n), dtype=float, requires_grad=True, device=device)
+    s = wp.array(np.full(n, 5.0), dtype=float, requires_grad=True, device=device)
+    y = wp.zeros(n, dtype=float, requires_grad=True, retain_grad=True, device=device)
+    loss = wp.zeros(1, dtype=float, requires_grad=True, device=device)
+
+    tape = wp.Tape()
+    with tape:
+        wp.launch(mul_constant, dim=n, inputs=[x], outputs=[y], device=device)
+        wp.copy(y, s)
+        wp.launch(sum_kernel, dim=n, inputs=[y], outputs=[loss], device=device)
+    tape.backward(loss)
+
+    # with retained gradients the dead write's adjoint is preserved (documented
+    # double-counting hazard of retain_grad on multiply-written arrays)
+    assert_np_equal(s.grad.numpy(), np.ones(n))
+    assert_np_equal(x.grad.numpy(), np.full(n, 2.0))
+
+
+def test_tape_copy_adjoint_views_and_offsets(test, device):
+    """Verify accumulation and consumption land in exactly the copied window."""
+    n = 4
+
+    # partial copy with offsets: only the copied region receives the copy's
+    # adjoint contribution, accumulated on top of the kernel's contribution
+    x = wp.array(np.arange(1.0, n + 1), dtype=float, requires_grad=True, device=device)
+    doubled = wp.zeros_like(x)
+    window = wp.zeros(2, dtype=float, requires_grad=True, device=device)
+    loss = wp.zeros(1, dtype=float, requires_grad=True, device=device)
+
+    tape = wp.Tape()
+    with tape:
+        wp.copy(window, x, dest_offset=0, src_offset=1, count=2)
+        wp.launch(mul_constant, dim=n, inputs=[x, doubled], device=device)
+        wp.launch(sum_kernel, dim=n, inputs=[doubled], outputs=[loss], device=device)
+        wp.launch(sum_kernel, dim=2, inputs=[window], outputs=[loss], device=device)
+    tape.backward(loss)
+
+    # dL/dx = 2 everywhere, plus 1 on the two elements routed through the window
+    assert_np_equal(x.grad.numpy(), np.array([2.0, 3.0, 3.0, 2.0]))
+
+    # windowed copy from a strided 1D source view (logical element offsets)
+    base = wp.array(np.ones((3, 4), dtype=np.float32), dtype=float, requires_grad=True, device=device)
+    col = base[:, 2]
+    dst = wp.zeros(2, dtype=float, requires_grad=True, device=device)
+    loss = wp.zeros(1, dtype=float, requires_grad=True, device=device)
+
+    tape = wp.Tape()
+    with tape:
+        wp.copy(dst, col, src_offset=1, count=2)
+        wp.launch(sum_kernel, dim=2, inputs=[dst], outputs=[loss], device=device)
+    tape.backward(loss)
+
+    expected = np.zeros((3, 4), dtype=np.float32)
+    expected[1:, 2] = 1.0
+    assert_np_equal(base.grad.numpy(), expected)
+
+    # non-contiguous destination: the consumption zeroing routes through the
+    # strided fill path and must clear exactly the copied column
+    base = wp.array(np.ones((3, 4), dtype=np.float32), dtype=float, requires_grad=True, device=device)
+    col = base[:, 2]
+    src = wp.array(np.ones(3, dtype=np.float32), dtype=float, requires_grad=True, device=device)
+    loss = wp.zeros(1, dtype=float, requires_grad=True, device=device)
+
+    tape = wp.Tape()
+    with tape:
+        wp.copy(col, src)
+        wp.launch(sum_kernel_2d, dim=(3, 4), inputs=[base], outputs=[loss], device=device)
+    tape.backward(loss)
+
+    assert_np_equal(src.grad.numpy(), np.ones(3, dtype=np.float32))
+    expected = np.ones((3, 4), dtype=np.float32)
+    expected[:, 2] = 0.0
+    assert_np_equal(base.grad.numpy(), expected)
+
+    # a higher-rank non-contiguous view (full-array copy) via clone
+    x = wp.array(np.ones((2, 3, 4)), dtype=wp.float64, requires_grad=True, device=device)
+    view = x[:, 0:2, :]
+
+    tape = wp.Tape()
+    with tape:
+        cloned = wp.clone(view)
+    tape.backward(grads={cloned: wp.ones_like(cloned)})
+
+    expected = np.zeros((2, 3, 4))
+    expected[:, 0:2, :] = 1.0
+    assert_np_equal(x.grad.numpy(), expected)
+
+
+def test_tape_copy_adjoint_out_of_scope(test, device):
+    """Verify out-of-scope copies keep the previous byte-copy adjoint (accumulation deferred to follow-up work)."""
+    n = 4
+
+    # overlapping self-copy: the incoming all-ones gradient is left in place
+    # (the analytic gradient with accumulation would be [2, 1, 1, 0])
+    y = wp.array(np.arange(1.0, n + 1), dtype=float, requires_grad=True, device=device)
+    loss = wp.zeros(1, dtype=float, requires_grad=True, device=device)
+
+    tape = wp.Tape()
+    with tape:
+        wp.copy(y, y, dest_offset=1, src_offset=0, count=3)
+        wp.launch(sum_kernel, dim=n, inputs=[y], outputs=[loss], device=device)
+    tape.backward(loss)
+
+    assert_np_equal(y.grad.numpy(), np.ones(n))
+
+    # interleaved columns of one base: byte extents overlap, so the conservative
+    # check routes to the byte-copy adjoint (accumulation would give [2, 0] per row)
+    base = wp.array(np.ones((n, 2), dtype=np.float32), dtype=float, requires_grad=True, device=device)
+    loss = wp.zeros(1, dtype=float, requires_grad=True, device=device)
+
+    tape = wp.Tape()
+    with tape:
+        wp.copy(base[:, 1], base[:, 0])
+        wp.launch(sum_kernel_2d, dim=(n, 2), inputs=[base], outputs=[loss], device=device)
+    tape.backward(loss)
+
+    assert_np_equal(base.grad.numpy(), np.ones((n, 2), dtype=np.float32))
+
+    # struct dtypes: the gradient propagates by overwrite and the destination
+    # gradient is not consumed
+    xs = wp.zeros(n, dtype=CopyAdjointStruct, requires_grad=True, device=device)
+    loss = wp.zeros(1, dtype=float, requires_grad=True, device=device)
+
+    tape = wp.Tape()
+    with tape:
+        cloned = wp.clone(xs)
+        wp.launch(sum_kernel_struct, dim=n, inputs=[cloned], outputs=[loss], device=device)
+    tape.backward(loss)
+
+    assert_np_equal(xs.grad.numpy()["a"], np.ones(n, dtype=np.float32))
+    assert_np_equal(cloned.grad.numpy()["a"], np.ones(n, dtype=np.float32))
+
+    # boolean scalars and composites have no addition overloads and must not
+    # fail at backward; the overwrite adjoint leaves the destination gradient
+    # unconsumed
+    for bool_dtype in (wp.bool, wp.types.vector(length=3, dtype=wp.bool)):
+        b = wp.zeros(n, dtype=bool_dtype, requires_grad=True, device=device)
+        tape = wp.Tape()
+        with tape:
+            cloned_b = wp.clone(b)
+        cloned_b.grad.fill_(True)
+        tape.backward()
+
+        test.assertTrue(bool(np.all(b.grad.numpy())))
+
+    # reinterpreting same-size dtypes: the source gradient receives the
+    # destination gradient's bytes and the destination gradient is not consumed
+    a = wp.array(np.ones(n, dtype=np.float32), dtype=float, requires_grad=True, device=device)
+    b = wp.zeros(n, dtype=wp.int32, requires_grad=True, device=device)
+
+    tape = wp.Tape()
+    with tape:
+        wp.copy(b, a)
+    b.grad.assign(np.ones(n, dtype=np.int32))
+    tape.backward()
+
+    assert_np_equal(a.grad.numpy(), np.ones(n, dtype=np.int32).view(np.float32))
+    assert_np_equal(b.grad.numpy(), np.ones(n, dtype=np.int32))
+
+    # cross-device copies: the previous overwrite adjoint applies
+    # (with accumulation this would be 3.0)
+    if device.is_cuda:
+        x = wp.array(np.ones(n, dtype=np.float32), dtype=float, requires_grad=True, device="cpu")
+        dst = wp.zeros(n, dtype=float, requires_grad=True, device=device)
+        yc = wp.zeros_like(x)
+        loss_cpu = wp.zeros(1, dtype=float, requires_grad=True, device="cpu")
+        loss_dev = wp.zeros(1, dtype=float, requires_grad=True, device=device)
+
+        tape = wp.Tape()
+        with tape:
+            wp.copy(dst, x)
+            wp.launch(mul_constant, dim=n, inputs=[x], outputs=[yc], device="cpu")
+            wp.launch(sum_kernel, dim=n, inputs=[yc], outputs=[loss_cpu], device="cpu")
+            wp.launch(sum_kernel, dim=n, inputs=[dst], outputs=[loss_dev], device=device)
+        tape.backward(
+            grads={
+                loss_cpu: wp.ones(1, dtype=float, device="cpu"),
+                loss_dev: wp.ones(1, dtype=float, device=device),
+            }
+        )
+
+        assert_np_equal(x.grad.numpy(), np.full(n, 1.0))
+
+
+def test_tape_copy_adjoint_stream(test, device):
+    """Verify copy adjoints are ordered with the backward pass on non-current streams."""
+    # a forward copy issued on a non-current stream: the adjoint operations are
+    # ordered against the rest of the backward pass via the recorded stream
+    n = 1 << 20
+    stream = wp.Stream(device)
+    x = wp.array(np.ones(n, dtype=np.float32), dtype=float, requires_grad=True, device=device)
+    doubled = wp.zeros_like(x)
+    dst = wp.zeros_like(x)
+    loss = wp.zeros(1, dtype=float, requires_grad=True, device=device)
+
+    tape = wp.Tape()
+    with tape:
+        wp.copy(dst, x, stream=stream)
+        wp.launch(mul_constant, dim=n, inputs=[x, doubled], device=device)
+        wp.launch(sum_kernel, dim=n, inputs=[doubled], outputs=[loss], device=device)
+        wp.launch(sum_kernel, dim=n, inputs=[dst], outputs=[loss], device=device)
+    tape.backward(loss)
+
+    assert_np_equal(x.grad.numpy(), np.full(n, 3.0))
+
+
+def test_tape_copy_adjoint_graph_capture(test, device):
+    """Verify backward passes with same-device copy adjoints capture and replay exactly."""
+    # the same-device copy adjoint performs no allocations (including for
+    # non-contiguous views), so a backward pass containing it stays capturable
+    # in a CUDA graph; gradients must accumulate identically across replays
+    n = 4
+    x = wp.array(np.ones((n, 2), dtype=np.float32), dtype=float, requires_grad=True, device=device)
+    col = x[:, 0]  # strided view
+    dst = wp.zeros(n, dtype=float, requires_grad=True, device=device)
+    loss = wp.zeros(1, dtype=float, requires_grad=True, device=device)
+
+    tape = wp.Tape()
+    with tape:
+        wp.copy(dst, col)
+        wp.launch(sum_kernel, dim=n, inputs=[dst], outputs=[loss], device=device)
+
+    # warm up module loads outside of the capture
+    tape.backward(loss)
+    tape.zero()
+
+    with wp.ScopedCapture(device, force_module_load=False) as capture:
+        tape.backward(loss)
+
+    wp.capture_launch(capture.graph)
+    wp.capture_launch(capture.graph)
+
+    # two replays accumulate two copy-adjoint contributions into the viewed column
+    expected = np.zeros((n, 2), dtype=np.float32)
+    expected[:, 0] = 2.0
+    assert_np_equal(x.grad.numpy(), expected)
+
+
+def test_tape_backward_cuda_launch_failure(test, device):
+    """Raise when Tape backward hits CUDA launch errors.
+
+    Corrupt the recorded backward launch block size to reproduce the stale-gradient failure mode.
+    Protects ``Tape.backward()`` from returning after a failed replay with stale or missing gradients.
+    """
+    x = wp.array([1.0], dtype=wp.float32, device=device, requires_grad=True)
+    y = wp.empty_like(x, requires_grad=True)
+
+    tape = wp.Tape()
+    with tape:
+        wp.launch(kernel=mul_constant, dim=x.size, inputs=[x], outputs=[y], block_dim=256, device=device)
+
+    launch = tape.launches[0]
+    test.assertEqual(len(launch), 8)
+    launch[6] = 2048  # block_dim
+
+    with test.assertRaisesRegex(RuntimeError, r"Error launching kernel: .*mul_constant.*Warp CUDA error"):
+        tape.backward(grads={y: wp.ones_like(y)})
+
+
 devices = get_test_devices()
+cuda_devices = get_cuda_test_devices()
 
 
 class TestTape(unittest.TestCase):
@@ -315,6 +729,50 @@ class TestTape(unittest.TestCase):
             with wp.Tape():
                 with wp.Tape():
                     pass
+
+    def test_tape_scope_end_without_matching_begin(self):
+        tape = wp.Tape()
+
+        with self.assertRaisesRegex(RuntimeError, "ended tape scope, but scope not present"):
+            tape.record_scope_end()
+
+    def test_tape_scope_end_twice_raises(self):
+        tape = wp.Tape()
+
+        tape.record_scope_begin("scope")
+        tape.record_scope_end()
+
+        with self.assertRaisesRegex(RuntimeError, "ended tape scope, but scope not present"):
+            tape.record_scope_end()
+
+    def test_tape_nested_nonempty_scope_markers(self):
+        tape = wp.Tape()
+
+        tape.record_scope_begin("outer")
+        tape.record_scope_begin("inner")
+        tape.launches.append(object())
+        tape.record_scope_end()
+        tape.record_scope_end()
+
+        self.assertEqual(
+            tape.scopes,
+            [
+                (0, "outer", {}),
+                (0, "inner", {}),
+                (1, None, None),
+                (1, None, None),
+            ],
+        )
+
+    def test_tape_empty_nested_scope_markers_removed(self):
+        tape = wp.Tape()
+
+        tape.record_scope_begin("outer")
+        tape.record_scope_begin("inner")
+        tape.record_scope_end()
+        tape.record_scope_end()
+
+        self.assertEqual(tape.scopes, [])
 
 
 add_function_test(TestTape, "test_tape_mul_constant", test_tape_mul_constant, devices=devices)
@@ -326,6 +784,19 @@ add_function_test(TestTape, "test_tape_visualize", test_tape_visualize, devices=
 add_function_test(TestTape, "test_tape_struct_subscript", test_tape_struct_subscript, devices=devices)
 add_function_test(TestTape, "test_tape_nested_struct_subscript", test_tape_nested_struct_subscript, devices=devices)
 add_function_test(TestTape, "test_tape_visualize_subscript", test_tape_visualize_subscript, devices=devices)
+add_function_test(TestTape, "test_tape_copy_adjoint_accumulation", test_tape_copy_adjoint_accumulation, devices=devices)
+add_function_test(TestTape, "test_tape_copy_adjoint_consumption", test_tape_copy_adjoint_consumption, devices=devices)
+add_function_test(
+    TestTape, "test_tape_copy_adjoint_views_and_offsets", test_tape_copy_adjoint_views_and_offsets, devices=devices
+)
+add_function_test(TestTape, "test_tape_copy_adjoint_out_of_scope", test_tape_copy_adjoint_out_of_scope, devices=devices)
+add_function_test(TestTape, "test_tape_copy_adjoint_stream", test_tape_copy_adjoint_stream, devices=cuda_devices)
+add_function_test(
+    TestTape, "test_tape_copy_adjoint_graph_capture", test_tape_copy_adjoint_graph_capture, devices=cuda_devices
+)
+add_function_test(
+    TestTape, "test_tape_backward_cuda_launch_failure", test_tape_backward_cuda_launch_failure, devices=cuda_devices
+)
 
 
 if __name__ == "__main__":
